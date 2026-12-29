@@ -1,228 +1,130 @@
-import { Fragment, useMemo, useRef, type ReactNode } from 'react'
-
-// ─── Hurl file icon ─────────────────────────────────────────────────────────
+import { useEffect, useRef } from 'react'
+import { basicSetup } from 'codemirror'
+import { Annotation, Compartment, EditorState, Prec, Transaction, type Range } from '@codemirror/state'
+import { Decoration, EditorView, ViewPlugin, keymap, placeholder as hint, type ViewUpdate } from '@codemirror/view'
+import './authoring.css'
 
 export function HurlIcon({ className }: { className?: string }) {
   return (
     <svg viewBox="0 0 24 24" className={className} aria-label="Hurl file">
-      <path d="M3,4 H15 V2 L21,7 L15,12 V10 H3 Z" fill="#ff0288" />
-      <path d="M21,14 H9 V12 L3,17 L9,22 V20 H21 Z" fill="#ff0288" />
+      <path d="M3,4 H15 V2 L21,7 L15,12 V10 H3 Z" fill="#e91978" />
+      <path d="M21,14 H9 V12 L3,17 L9,22 V20 H21 Z" fill="#e91978" />
     </svg>
   )
 }
 
-// ─── Hurl syntax highlighting ───────────────────────────────────────────────
-
-const HURL_SECTIONS = new Set([
-  'QueryStringParams', 'Query', 'FormParams', 'Form', 'MultipartFormData',
-  'Multipart', 'Cookies', 'Captures', 'Asserts', 'Options', 'BasicAuth',
-])
-
-const ASSERT_KW = new Set([
-  'jsonpath', 'xpath', 'header', 'cookie', 'body', 'bytes', 'sha256', 'md5',
-  'status', 'url', 'duration', 'certificate', 'ip', 'variable', 'regex',
-])
-
-function renderWithTemplates(text: string, baseCls: string): ReactNode {
-  if (!text) return null
-  const parts = text.split(/(\{\{.*?\}\}|"[^"]*")/g)
-  return (
-    <>
-      {parts.map((part, i) => {
-        if (part.startsWith('{{') && part.endsWith('}}'))
-          return <span key={i} className="text-orange-600">{part}</span>
-        if (part.startsWith('"') && part.endsWith('"'))
-          return <span key={i} className="text-amber-700">{part}</span>
-        return <span key={i} className={baseCls}>{part}</span>
-      })}
-    </>
-  )
+// Use marks on the actual editor text. Long URLs, selection, proportional
+// font fallback and wrapping cannot drift from a separate highlighted layer.
+function highlight(view: EditorView) {
+  const ranges: Range<Decoration>[] = []
+  function mark(from: number, text: string, style: string) {
+    if (text) ranges.push(Decoration.mark({ class: 'hurl-' + style }).range(from, from + text.length))
+  }
+  for (const { from, to } of view.visibleRanges) {
+    for (let pos = from; pos <= to;) {
+      const line = view.state.doc.lineAt(pos)
+      pos = line.to + 1
+      const text = line.text
+      if (/^\s*#/.test(text)) {
+        mark(line.from, text, 'comment')
+        continue
+      }
+      const method = text.match(/^(?:GET|HEAD|POST|PUT|DELETE|PATCH|OPTIONS|CONNECT|TRACE)\b/)
+      const response = text.match(/^HTTP(?:\/[\d.]+)?\s+(?:\*|\d{3})/)
+      const section = text.match(/^\[[a-zA-Z]+\]/)
+      const header = text.match(/^[\w.-]+(?=\s*:)/)
+      const query = text.match(/^(?:jsonpath|xpath|header|cookie|body|bytes|sha256|md5|status|url|duration|certificate|ip|variable|regex)\b/)
+      if (method) {
+        mark(line.from, method[0], 'method')
+        mark(line.from + method[0].length, text.slice(method[0].length), 'url')
+      } else if (response || section) mark(line.from, (response || section)![0], 'section')
+      else if (header || query) mark(line.from, (header || query)![0], 'field')
+      for (const token of text.matchAll(/\{\{[^{}]*\}\}|"(?:[^"\\]|\\.)*"|\b(?:contains|startsWith|endsWith|matches|exists|not|true|false|null|\d+)\b/g)) {
+        const word = token[0]
+        if (response && token.index! < response[0].length) continue
+        mark(line.from + token.index!, word, word.startsWith('"') ? 'string' : word.startsWith('{{') ? 'variable' : 'literal')
+      }
+    }
+  }
+  return Decoration.set(ranges, true)
 }
 
-function renderAssertRest(text: string): ReactNode {
-  const parts = text.split(
-    /(\{\{.*?\}\}|"[^"]*"|\b(?:==|!=|>=|<=|>|<|contains|includes|startsWith|endsWith|matches|exists|isInteger|isFloat|isBoolean|isString|isCollection|not exists|not|count)\b)/g
-  )
-  return (
-    <>
-      {parts.map((part, i) => {
-        if (part.startsWith('{{') && part.endsWith('}}'))
-          return <span key={i} className="text-orange-600">{part}</span>
-        if (part.startsWith('"') && part.endsWith('"'))
-          return <span key={i} className="text-amber-700">{part}</span>
-        if (/^(==|!=|>=|<=|>|<|contains|includes|startsWith|endsWith|matches|exists|isInteger|isFloat|isBoolean|isString|isCollection|not exists|not|count)$/.test(part))
-          return <span key={i} className="text-pink-600 font-semibold">{part}</span>
-        if (/^\s*\d+(\.\d+)?\s*$/.test(part))
-          return <span key={i} className="text-purple-600">{part}</span>
-        return <span key={i} className="text-gray-500">{part}</span>
-      })}
-    </>
-  )
-}
-
-export function highlightHurlLine(line: string): ReactNode {
-  if (!line) return ' '
-
-  if (/^\s*#/.test(line))
-    return <span className="text-gray-400 italic">{line}</span>
-
-  const methodMatch = line.match(/^(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|CONNECT|TRACE)\b(.*)/)
-  if (methodMatch) {
-    return (
-      <>
-        <span className="text-emerald-600 font-bold">{methodMatch[1]}</span>
-        {renderWithTemplates(methodMatch[2], 'text-blue-600')}
-      </>
-    )
+const fromParent = Annotation.define<boolean>()
+const syntax = ViewPlugin.fromClass(class {
+  decorations
+  constructor(view: EditorView) { this.decorations = highlight(view) }
+  update(update: ViewUpdate) {
+    if (update.docChanged || update.viewportChanged) this.decorations = highlight(update.view)
   }
+}, { decorations: plugin => plugin.decorations })
 
-  const httpMatch = line.match(/^(HTTP(?:\/[\d.]+)?)\s+(\*|\d{3})(.*)/)
-  if (httpMatch) {
-    const code = httpMatch[2] === '*' ? 0 : parseInt(httpMatch[2])
-    const statusCls =
-      code >= 500 ? 'text-red-600 font-bold' :
-      code >= 400 ? 'text-amber-600 font-bold' :
-      code >= 300 ? 'text-yellow-600 font-bold' :
-      code === 0  ? 'text-gray-500 font-bold' :
-      'text-emerald-600 font-bold'
-    return (
-      <>
-        <span className="text-purple-600 font-bold">{httpMatch[1]}</span>
-        <span className="text-gray-400"> </span>
-        <span className={statusCls}>{httpMatch[2]}</span>
-        {httpMatch[3] && <span className="text-gray-500">{httpMatch[3]}</span>}
-      </>
-    )
-  }
-
-  const sectionMatch = line.match(/^(\[)(\w+)(\])(.*)/)
-  if (sectionMatch && HURL_SECTIONS.has(sectionMatch[2])) {
-    return (
-      <>
-        <span className="text-purple-500">{sectionMatch[1]}</span>
-        <span className="text-purple-600 font-bold">{sectionMatch[2]}</span>
-        <span className="text-purple-500">{sectionMatch[3]}</span>
-        {sectionMatch[4] && <span className="text-gray-500">{sectionMatch[4]}</span>}
-      </>
-    )
-  }
-
-  const headerMatch = line.match(/^([A-Za-z][\w-]*)(\s*:\s*)(.*)$/)
-  if (headerMatch) {
-    return (
-      <>
-        <span className="text-teal-600">{headerMatch[1]}</span>
-        <span className="text-gray-400">{headerMatch[2]}</span>
-        {renderWithTemplates(headerMatch[3], 'text-gray-700')}
-      </>
-    )
-  }
-
-  const trimmed = line.trimStart()
-  const indent = line.slice(0, line.length - trimmed.length)
-  const firstWord = trimmed.split(/\s/)[0]
-  if (ASSERT_KW.has(firstWord)) {
-    return (
-      <>
-        {indent && <span>{indent}</span>}
-        <span className="text-cyan-700 font-medium">{firstWord}</span>
-        {renderAssertRest(trimmed.slice(firstWord.length))}
-      </>
-    )
-  }
-
-  return renderWithTemplates(line, 'text-gray-800')
-}
-
-// ─── Editor component ───────────────────────────────────────────────────────
-
-const EDITOR_STYLE: React.CSSProperties = {
-  fontFamily: '"JetBrains Mono", ui-monospace, SFMono-Regular, monospace',
-  fontSize: '12px',
-  lineHeight: '20px',
-  padding: '16px',
-  margin: 0,
-  border: 'none',
-  outline: 'none',
-  tabSize: 2,
-  letterSpacing: 'normal',
-  wordSpacing: 'normal',
-}
-
-export default function HurlEditor({ value, onChange, readOnly, placeholder }: {
+interface Props {
   value: string
-  onChange: (v: string) => void
+  onChange?: (text: string) => void
   readOnly?: boolean
   placeholder?: string
-}) {
-  const preRef = useRef<HTMLPreElement>(null)
-  const taRef = useRef<HTMLTextAreaElement>(null)
+  goToLine?: { line: number }
+}
 
-  const highlighted = useMemo(() => {
-    if (!value && placeholder)
-      return <span className="text-gray-400 italic">{placeholder}</span>
-    const lines = value.split('\n')
-    return lines.map((line, i) => (
-      <Fragment key={i}>
-        {i > 0 && '\n'}
-        {highlightHurlLine(line)}
-      </Fragment>
-    ))
-  }, [value, placeholder])
+export default function HurlEditor({ value, onChange, readOnly = false, placeholder, goToLine }: Props) {
+  const container = useRef<HTMLDivElement>(null)
+  const editor = useRef<EditorView | null>(null)
+  const settings = useRef(new Compartment())
+  const initial = useRef(value)
+  const change = useRef(onChange)
+  change.current = onChange
 
-  const syncScroll = () => {
-    if (preRef.current && taRef.current) {
-      preRef.current.scrollTop = taRef.current.scrollTop
-      preRef.current.scrollLeft = taRef.current.scrollLeft
+  useEffect(() => {
+    const doc = initial.current
+    const crlf = doc.includes('\r\n') && !/(^|[^\r])\n/.test(doc)
+    const view = new EditorView({
+      parent: container.current!,
+      doc,
+      extensions: [
+        basicSetup,
+        syntax,
+        settings.current.of([]),
+        EditorState.lineSeparator.of(crlf ? '\r\n' : '\n'),
+        EditorView.lineWrapping,
+        // The surrounding workspace owns these shortcuts. Mod+Enter would
+        // otherwise insert a blank line immediately before a run.
+        Prec.highest(keymap.of([{ key: 'Mod-Enter', run: () => true }, { key: 'Mod-s', run: () => true }])),
+        EditorView.updateListener.of(update => {
+          if (update.docChanged && !update.transactions.some(t => t.annotation(fromParent))) {
+            change.current?.(update.state.sliceDoc())
+          }
+        }),
+      ],
+    })
+    editor.current = view
+    return () => { view.destroy(); editor.current = null }
+  }, [])
+
+  useEffect(() => {
+    editor.current?.dispatch({ effects: settings.current.reconfigure([
+      EditorState.readOnly.of(readOnly), EditorView.editable.of(!readOnly),
+      EditorView.contentAttributes.of({ 'aria-label': 'Hurl source', 'aria-readonly': String(readOnly), tabindex: '0' }),
+      placeholder ? hint(placeholder) : [],
+    ]) })
+  }, [readOnly, placeholder])
+
+  useEffect(() => {
+    const view = editor.current
+    if (view && view.state.sliceDoc() !== value) {
+      view.dispatch({
+        changes: { from: 0, to: view.state.doc.length, insert: value },
+        annotations: [fromParent.of(true), Transaction.addToHistory.of(false)],
+      })
     }
-  }
+  }, [value])
 
-  const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === 'Tab' && !e.shiftKey) {
-      e.preventDefault()
-      const ta = e.currentTarget
-      const start = ta.selectionStart
-      const end = ta.selectionEnd
-      const next = value.slice(0, start) + '  ' + value.slice(end)
-      onChange(next)
-      requestAnimationFrame(() => { ta.selectionStart = ta.selectionEnd = start + 2 })
-    }
-  }
+  useEffect(() => {
+    const view = editor.current
+    if (!view || !goToLine || !Number.isInteger(goToLine.line)) return
+    const { from } = view.state.doc.line(Math.min(view.state.doc.lines, Math.max(1, goToLine.line)))
+    view.dispatch({ selection: { anchor: from }, effects: EditorView.scrollIntoView(from, { y: 'center' }) })
+    view.focus()
+  }, [goToLine])
 
-  if (readOnly) {
-    return (
-      <pre
-        className="flex-1 overflow-auto m-0 whitespace-pre bg-gray-50"
-        style={EDITOR_STYLE}
-      >
-        {highlighted}
-        {'\n'}
-      </pre>
-    )
-  }
-
-  return (
-    <div className="relative flex-1 overflow-hidden bg-white">
-      <pre
-        ref={preRef}
-        className="absolute inset-0 m-0 overflow-hidden whitespace-pre pointer-events-none select-none"
-        style={EDITOR_STYLE}
-        aria-hidden="true"
-      >
-        {highlighted}
-        {'\n'}
-      </pre>
-      <textarea
-        ref={taRef}
-        className="absolute inset-0 w-full h-full m-0 whitespace-pre bg-transparent resize-none"
-        style={{ ...EDITOR_STYLE, color: 'transparent', caretColor: '#1f2937' }}
-        value={value}
-        onChange={e => onChange(e.target.value)}
-        onScroll={syncScroll}
-        onKeyDown={handleKeyDown}
-        spellCheck={false}
-        wrap="off"
-      />
-    </div>
-  )
+  return <div ref={container} className="hurl-editor" data-readonly={readOnly} />
 }

@@ -4,7 +4,9 @@ import (
 	"embed"
 	"fmt"
 	"io/fs"
+	"net"
 	"net/http"
+	"strconv"
 	"sync"
 
 	"github.com/spinframework/dash/internal/config"
@@ -23,6 +25,9 @@ type Options struct {
 	OTel        *otel.Receiver
 	OTelMetrics *otel.MetricsReceiver
 	Cfg         *config.AppConfig
+	// SQLiteFiles maps runtime labels to local files. The manifest determines
+	// which of these labels the browser may inspect.
+	SQLiteFiles map[string]string
 
 	// Dir is the working directory of the Spin application (where spin.toml lives).
 	Dir string
@@ -56,9 +61,11 @@ func New(opts Options) (*http.ServeMux, error) {
 	// --- Read-only API routes ---
 	mux.Handle("/api/logs", opts.Hub)
 	mux.HandleFunc("/api/status", statusHandler(opts.Runner))
+	mux.HandleFunc("GET /api/wasm", wasmHandler(opts.Cfg, cfgMu))
 	mux.HandleFunc("/api/app", appHandler(opts.Cfg, cfgMu, opts.Runner, opts.AllowMutations))
 	mux.HandleFunc("/api/vars", varsHandler(opts.Cfg, cfgMu))
 	mux.HandleFunc("/api/traces", tracesHandler(opts.OTel))
+	mux.HandleFunc("GET /api/traces/stream", traceStreamHandler(opts.OTel))
 	mux.HandleFunc("/api/otel-metrics", otelMetricsHandler(opts.OTelMetrics))
 	mux.HandleFunc("/api/templates", templatesHandler())
 	mux.HandleFunc("/api/version", versionHandler(opts.CommitSHA))
@@ -67,10 +74,16 @@ func New(opts Options) (*http.ServeMux, error) {
 	mux.HandleFunc("/api/kv/stores", kvStoresHandler(opts.Cfg, cfgMu))
 	mux.HandleFunc("/api/kv/stores/", kvProxyHandler(opts.Runner))
 
+	// --- Read-only SQLite browser ---
+	browser := sqliteBrowser{dir: opts.Dir, paths: opts.SQLiteFiles, cfg: opts.Cfg, mu: cfgMu}
+	mux.HandleFunc("GET /api/sqlite", browser.list)
+	mux.HandleFunc("GET /api/sqlite/db", browser.tables)
+	mux.HandleFunc("POST /api/sqlite/query", browser.query)
+
 	// --- Hurl HTTP testing routes ---
 	mux.HandleFunc("/api/hurl-tests", hurlTestsHandler(opts.Dir, hurlStore))
-	mux.HandleFunc("/api/hurl-run", hurlRunHandler(opts.Dir, opts.Runner, opts.Cfg, hurlStore))
-	mux.HandleFunc("/api/hurl-run-all", hurlRunAllHandler(opts.Dir, opts.Runner, opts.Cfg, hurlStore))
+	mux.HandleFunc("/api/hurl-run", hurlRunHandler(opts.Dir, opts.Runner, opts.Cfg, hurlStore, opts.OTel))
+	mux.HandleFunc("/api/hurl-run-all", hurlRunAllHandler(opts.Dir, opts.Runner, opts.Cfg, hurlStore, opts.OTel))
 
 	// --- Mutation routes (require --allow-edits) ---
 	mutationGuard := func(h http.HandlerFunc) http.HandlerFunc {
@@ -92,6 +105,11 @@ func New(opts Options) (*http.ServeMux, error) {
 	mux.HandleFunc("/api/restart", restartHandler(opts.Runner))
 	mux.HandleFunc("/api/build-restart", buildAndRestartHandler(&opts))
 
+	// Unknown API routes should never return a successful HTML response.
+	mux.HandleFunc("/api/", func(w http.ResponseWriter, _ *http.Request) {
+		jsonErr(w, http.StatusNotFound, "unknown API route")
+	})
+
 	// --- SPA static file handler ---
 	distFS, err := fs.Sub(embeddedUI, "ui/dist")
 	if err != nil {
@@ -111,7 +129,8 @@ func New(opts Options) (*http.ServeMux, error) {
 	return mux, nil
 }
 
-// Addr returns the listen address string for the given port.
-func Addr(port int) string {
-	return fmt.Sprintf(":%d", port)
+// Addr returns the listen address string for the given host and port. An
+// empty host is every interface.
+func Addr(host string, port int) string {
+	return net.JoinHostPort(host, strconv.Itoa(port))
 }

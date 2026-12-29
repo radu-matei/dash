@@ -9,9 +9,10 @@ async function get<T>(path: string, signal?: AbortSignal): Promise<T> {
   return res.json()
 }
 
-async function post<T>(path: string, body: unknown): Promise<T> {
+async function post<T>(path: string, body: unknown, signal?: AbortSignal): Promise<T> {
   const res = await fetch(`${BASE}${path}`, {
     method: 'POST',
+    signal,
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   })
@@ -54,7 +55,45 @@ export interface BuildInfo {
   watch?: string[]
 }
 
+export interface TargetEnvironment {
+  kind: 'catalogue' | 'url' | 'path'
+  value: string
+  source: 'local' | 'cache' | 'snapshot' | 'remote' | 'missing' | 'unreadable' | 'skipped'
+  revision?: string
+  definition?: {
+    triggers: { type: string; worlds: string[]; capabilities?: string[] }[]
+    defaultWorlds?: string[]
+    defaultCapabilities?: string[]
+    configuration?: {
+      keyValueStores?: string[]
+      sqliteDatabases?: string[]
+      aiModels?: string[]
+    }
+    name?: string
+    version?: string
+  }
+}
+
+export interface ComponentDependency {
+  name: string
+  path?: string
+  component?: string
+  url?: string
+  digest?: string
+  registry?: string
+  package?: string
+  version?: string
+  export?: string
+  inheritAll?: boolean
+  inherit?: string[]
+}
+
 export interface ComponentInfo {
+  sourcePackage?: string
+  sourceVersion?: string
+  sourceRegistry?: string
+  dependencies?: ComponentDependency[]
+  targets?: TargetEnvironment[]
   id: string
   source: string
   sourceDigest?: string
@@ -69,7 +108,17 @@ export interface ComponentInfo {
   triggers?: TriggerInfo[]
 }
 
+export interface SpinRuntime {
+  version?: string
+  reuse?: string
+  concurrent?: string
+  idleTimeout?: string
+  requestTimeout?: string
+}
+
 export interface AppInfo {
+  runtime?: SpinRuntime
+  targets?: TargetEnvironment[]
   name: string
   description: string
   status: SpinStatus
@@ -79,6 +128,8 @@ export interface AppInfo {
   varCount: number
   /** Keys of all variables declared in [variables] in spin.toml. */
   variableKeys: string[]
+  /** Only declared variables. Secret values are omitted by the server. */
+  overviewVariables?: OverviewVariable[]
   listenAddr?: string
   /** True only when the dashboard was started with --allow-edits. */
   allowMutations: boolean
@@ -86,7 +137,11 @@ export interface AppInfo {
   hasKV: boolean
 }
 
-export const getApp = (signal?: AbortSignal) => get<AppInfo>('/api/app', signal)
+export async function getApp(signal?: AbortSignal): Promise<AppInfo> {
+  const app = await get<AppInfo>('/api/app', signal)
+  // A Go nil slice encodes as null for an app without triggers or variables.
+  return { ...app, components: app.components ?? [], triggers: app.triggers ?? [], variableKeys: app.variableKeys ?? [] }
+}
 
 // ── Logs ──────────────────────────────────────────────────────────────────────
 
@@ -97,6 +152,9 @@ export interface LogLine {
   /** 'stdout' | 'stderr' when stream === 'component' */
   subStream?: string
   line: string
+  timestampMs?: number
+  traceId?: string
+  spanId?: string
   /** injected by the log store — ms since epoch when the line arrived */
   receivedAt?: number
 }
@@ -116,6 +174,7 @@ export function subscribeToLogs(
 // ── Traces ────────────────────────────────────────────────────────────────────
 
 export interface Span {
+  kind?: 'internal' | 'server' | 'client' | 'producer' | 'consumer'
   traceId: string
   spanId: string
   parentId?: string
@@ -126,17 +185,31 @@ export interface Span {
   status: 'OK' | 'ERROR'
   attrs?: Record<string, string>
   events?: SpanEvent[]
+  /** true when the span arrived without a plausible start timestamp and
+   *  startTime was substituted with the receiver's arrival time */
+  timeEstimated?: boolean
 }
 
 export interface MetricPoint {
   timestamp: string
+  /** Number of observations behind a histogram mean. */
+  count?: number
   value: number
   attrs?: Record<string, string>
 }
 
-export const getTraces = (signal?: AbortSignal) => get<Span[]>('/api/traces', signal)
+export async function getTraces(signal?: AbortSignal): Promise<Span[]> {
+  const spans = await get<Array<Span & { durationNs?: number }>>('/api/traces', signal)
+  // Older receivers and synthetic spans report only whole milliseconds.
+  for (const span of spans ?? []) {
+    if (span.durationNs != null) span.durationMs = span.durationNs / 1_000_000
+  }
+  return spans ?? []
+}
 
 // ── Variables ─────────────────────────────────────────────────────────────────
+
+export type OverviewVariable = Pick<VarEntry, 'key' | 'source' | 'secret'> & { value?: string }
 
 export interface VarEntry {
   key: string
@@ -146,7 +219,7 @@ export interface VarEntry {
   declared: boolean
 }
 
-export const getVars = () => get<VarEntry[]>('/api/vars')
+export const getVars = (signal?: AbortSignal) => get<VarEntry[]>('/api/vars', signal)
 
 // ── OTel metrics ──────────────────────────────────────────────────────────────
 
@@ -255,6 +328,7 @@ export const buildAndRestart = () => post<MutationResult>('/api/build-restart', 
 // ── Hurl HTTP testing ────────────────────────────────────────────────────────
 
 export interface HurlTestFile {
+  modifiedAtMs?: number
   name: string
   path: string
   dir: string
@@ -269,6 +343,7 @@ export interface HurlTestListResponse {
 }
 
 export interface HurlRunResult {
+  cancelled?: boolean
   success: boolean
   output: string
   durationMs: number
@@ -276,6 +351,8 @@ export interface HurlRunResult {
   endTimeMs: number
   file: string
   exitCode: number
+  runId?: string
+  traceId?: string
 }
 
 export const getHurlTests = () => get<HurlTestListResponse>('/api/hurl-tests')
@@ -283,17 +360,90 @@ export const getHurlTests = () => get<HurlTestListResponse>('/api/hurl-tests')
 export const getHurlFile = (path: string) =>
   get<HurlTestFile>(`/api/hurl-file?path=${encodeURIComponent(path)}`)
 
-export const saveHurlFile = (path: string, content: string) =>
-  post<MutationResult & { path: string }>('/api/hurl-file', { path, content })
+export const saveHurlFile = (path: string, content: string, options?: { original?: string; createOnly?: boolean }) =>
+  post<MutationResult & { path: string }>('/api/hurl-file', { path, content, ...options })
 
-export const runHurlTest = (path: string, variables?: Record<string, string>) =>
-  post<HurlRunResult>('/api/hurl-run', { path, variables })
+export const runHurlTest = (path: string, variables?: Record<string, string>, signal?: AbortSignal, original?: string) =>
+  post<HurlRunResult>('/api/hurl-run', { path, variables, original }, signal)
 
 export const runAllHurlTests = (paths?: string[], variables?: Record<string, string>) =>
   post<{ results: HurlRunResult[] }>('/api/hurl-run-all', { paths, variables })
 
 export const deleteHurlFile = (path: string) =>
   post<MutationResult>('/api/hurl-delete', { path })
+
+// ── SQLite ──────────────────────────────────────────────────────────────────
+
+/** A local SQLite file. */
+export interface SQLiteDBInfo {
+  /** Relative to the application directory when the file is inside it. */
+  path: string
+  sizeBytes: number
+  modifiedAt: string
+}
+
+export interface SQLiteColumnInfo {
+  name: string
+  /** Declared type ("TEXT", "INTEGER", …); absent for untyped columns. */
+  type?: string
+  pk?: boolean
+  notNull?: boolean
+}
+
+export interface SQLiteTableInfo {
+  name: string
+  /** -1 when the count could not be read. */
+  rowCount: number
+  columns?: SQLiteColumnInfo[]
+  /** One entry per declared REFERENCES constraint. Null if unavailable. */
+  foreignKeys?: { table: string; columns: { from: string; to?: string }[] }[] | null
+}
+
+export interface SQLiteTablesResponse {
+  db: SQLiteDBInfo
+  tables: SQLiteTableInfo[]
+}
+
+/** Preview of binary data returned by SQLite. */
+export interface BlobCellValue {
+  $type: 'blob'
+  size: number
+  /** Hex of the first bytes; see hexTruncated. */
+  hex: string
+  hexTruncated?: boolean
+}
+
+/** SQLite INTEGER outside the range that JavaScript numbers can represent safely. */
+export interface IntegerCellValue {
+  $type: 'integer'
+  value: string
+}
+
+export type CellValue = string | number | boolean | null | BlobCellValue | IntegerCellValue
+
+export const isIntegerCell = (v: CellValue): v is IntegerCellValue =>
+  typeof v === 'object' && v !== null && v.$type === 'integer' && /^-?(?:0|[1-9]\d*)$/.test(v.value)
+
+export const isBlobCell = (v: unknown): v is BlobCellValue =>
+  typeof v === 'object' && v !== null && (v as { $type?: string }).$type === 'blob'
+
+export interface SQLiteQueryResult {
+  columns: string[]
+  /** SQLite source columns by ordinal. Computed expressions have no source. */
+  columnInfo?: { table?: string; column?: string; type?: string }[]
+  rows: CellValue[][] | null
+  truncated?: boolean
+}
+
+/** Local files behind the SQLite labels the app's components declare. */
+export const getSQLiteDatabases = (signal?: AbortSignal) =>
+  get<Record<string, SQLiteDBInfo>>('/api/sqlite', signal)
+
+export const getSQLiteTables = (label: string) =>
+  get<SQLiteTablesResponse>(`/api/sqlite/db?label=${encodeURIComponent(label)}`)
+
+export const querySQLite = (label: string, sql: string, columnInfo = false) =>
+  post<SQLiteQueryResult>('/api/sqlite/query', { label, sql, columnInfo, exactIntegers: true })
 
 // ── KV Explorer ──────────────────────────────────────────────────────────────
 
@@ -309,9 +459,13 @@ export const getKVStores = () => get<string[]>('/api/kv/stores')
 export const getKVKeys = (store: string) =>
   get<KVKeysResponse>(`/api/kv/stores/${encodeURIComponent(store)}/keys`)
 
+// A key can be empty or a dot segment, which browsers normalize in paths.
+const kvKeyURL = (store: string, key: string) =>
+  `/api/kv/stores/${encodeURIComponent(store)}/keys?${new URLSearchParams({ key })}`
+
 /** Get the raw bytes of a key value. Returns an ArrayBuffer for binary safety. */
 export async function getKVKeyRaw(store: string, key: string): Promise<ArrayBuffer> {
-  const res = await fetch(`/api/kv/stores/${encodeURIComponent(store)}/keys/${encodeURIComponent(key)}`)
+  const res = await fetch(kvKeyURL(store, key))
   if (!res.ok) {
     const body = await res.json().catch(() => ({ error: res.statusText }))
     throw new Error((body as { error?: string }).error ?? res.statusText)
@@ -322,7 +476,7 @@ export async function getKVKeyRaw(store: string, key: string): Promise<ArrayBuff
 /** Set (upsert) a key-value pair. Value is sent as raw bytes. */
 export async function setKVKey(store: string, key: string, value: string | ArrayBuffer): Promise<{ ok: boolean }> {
   const body = typeof value === 'string' ? new TextEncoder().encode(value) : value
-  const res = await fetch(`/api/kv/stores/${encodeURIComponent(store)}/keys/${encodeURIComponent(key)}`, {
+  const res = await fetch(kvKeyURL(store, key), {
     method: 'PUT',
     headers: { 'Content-Type': 'application/octet-stream' },
     body,
@@ -336,7 +490,7 @@ export async function setKVKey(store: string, key: string, value: string | Array
 
 /** Delete a key from a store. */
 export async function deleteKVKey(store: string, key: string): Promise<{ ok: boolean }> {
-  const res = await fetch(`/api/kv/stores/${encodeURIComponent(store)}/keys/${encodeURIComponent(key)}`, {
+  const res = await fetch(kvKeyURL(store, key), {
     method: 'DELETE',
   })
   if (!res.ok) {
@@ -345,4 +499,3 @@ export async function deleteKVKey(store: string, key: string): Promise<{ ok: boo
   }
   return { ok: true }
 }
-

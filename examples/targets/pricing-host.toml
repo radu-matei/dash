@@ -1,0 +1,10 @@
+# Only the prices store is available here. The optional incompatible.toml
+# fixture asks for the default store and fails this policy.
+[configuration]
+key_value_stores = ["prices"]
+sqlite_databases = []
+ai_models = []
+
+[triggers.http]
+# This policy checks configuration without requiring a WIT package.
+worlds = []

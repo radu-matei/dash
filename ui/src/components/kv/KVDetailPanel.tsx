@@ -1,340 +1,233 @@
 import { useEffect, useRef, useState } from 'react'
-import { Copy, Download, Trash2, Upload } from 'lucide-react'
-import type { KVKeyEntry } from './kvUtils'
-import { formatSize, TYPE_BADGE_CLASS, TYPE_LABEL } from './kvUtils'
+import { Braces, Download, Pencil, Trash2, Upload, X } from 'lucide-react'
+import CopyButton from '../CopyButton'
 import KVCodeEditor from './KVCodeEditor'
+import { BytePreview, JsonPreview } from './KVPreview'
+import { formatJson, jsonProblem } from './kvDetail'
+import { formatSize, type KVKeyEntry } from './kvUtils'
 
-type Tab = 'formatted' | 'raw' | 'edit'
-type InputMode = 'text' | 'file'
+type View = 'preview' | 'raw' | 'bytes' | 'edit'
+type Mode = 'json' | 'text' | 'file'
 
 interface Props {
   entry: KVKeyEntry
   isNew?: boolean
   onClose: () => void
-  onSave: (key: string, value: string | ArrayBuffer) => void
+  onSave: (key: string, value: string | ArrayBuffer) => Promise<void>
   onDelete: (key: string) => void
+  onDirtyChange?: (dirty: boolean) => void
+  onSavingChange?: (saving: boolean) => void
 }
 
-function detectLang(value: string): 'json' | 'text' {
-  try { JSON.parse(value); return 'json' } catch { return 'text' }
+function download(entry: KVKeyEntry) {
+  const blob = new Blob([entry.rawBytes ?? new TextEncoder().encode(entry.value ?? '')], { type: 'application/octet-stream' })
+  const a = document.createElement('a')
+  a.href = URL.createObjectURL(blob)
+  a.download = entry.key.replace(/[\\/]/g, '_') || 'kv-value.bin'
+  a.click()
+  URL.revokeObjectURL(a.href)
 }
 
-export default function KVDetailPanel({ entry, isNew, onClose, onSave, onDelete }: Props) {
-  const [activeTab, setActiveTab] = useState<Tab>(isNew ? 'edit' : 'formatted')
-  const [editValue, setEditValue] = useState('')
-  const [editLang, setEditLang] = useState<'json' | 'text'>('json')
-  const [dirty, setDirty] = useState(false)
-  const [jsonValid, setJsonValid] = useState(true)
-  const [newKeyName, setNewKeyName] = useState('')
-  const [inputMode, setInputMode] = useState<InputMode>('text')
-  const [fileName, setFileName] = useState<string | null>(null)
-  const [fileBytes, setFileBytes] = useState<ArrayBuffer | null>(null)
-  const keyInputRef = useRef<HTMLInputElement>(null)
-  const fileInputRef = useRef<HTMLInputElement>(null)
+function initialMode(entry: KVKeyEntry): Mode {
+  return entry.type === 'binary' ? 'file' : entry.type === 'json' ? 'json' : 'text'
+}
 
-  // Reset state when entry changes
-  const prevKeyRef = useRef<string | null>(null)
+export default function KVDetailPanel({ entry, isNew, onClose, onSave, onDelete, onDirtyChange, onSavingChange }: Props) {
+  const [view, setView] = useState<View>(isNew ? 'edit' : 'preview')
+  const [mode, setMode] = useState<Mode>(() => initialMode(entry))
+  const [text, setText] = useState<string | null>(null)
+  const [file, setFile] = useState<File | null>(null)
+  const [name, setName] = useState('')
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState('')
+  const fileInput = useRef<HTMLInputElement>(null)
+  const editing = view === 'edit'
+  const binary = entry.type === 'binary'
+  const json = entry.type === 'json'
+  const value = binary ? '' : entry.value ?? ''
+  const draft = text ?? value
+  const key = isNew ? name : entry.key
+  const dirty = file !== null || draft !== value || name.length > 0
+  const problem = editing && mode === 'json' ? jsonProblem(draft) : ''
+  const canSave = editing && !saving && (!isNew || !!name) && !problem && (mode === 'file' ? !!file : isNew || draft !== value)
+  const tabs: [View, string][] = []
+  if (!binary) tabs.push(['preview', json ? 'Tree' : 'Text'])
+  if (json) tabs.push(['raw', 'Raw'])
+  tabs.push(['bytes', 'Bytes'])
+
   useEffect(() => {
-    if (entry.key !== prevKeyRef.current) {
-      prevKeyRef.current = entry.key
-      if (isNew) {
-        setActiveTab('edit')
-        setEditValue('')
-        setEditLang('json')
-        setNewKeyName('')
-        setDirty(false)
-        setInputMode('text')
-        setFileName(null)
-        setFileBytes(null)
-        setTimeout(() => keyInputRef.current?.focus(), 50)
-      } else {
-        setActiveTab('formatted')
-        const v = entry.value ?? ''
-        setEditValue(v)
-        setEditLang(detectLang(v))
-        setDirty(false)
-        setInputMode('text')
-        setFileName(null)
-        setFileBytes(null)
-      }
-      setJsonValid(true)
+    onDirtyChange?.(dirty)
+    if (!dirty) return
+    const warn = (event: BeforeUnloadEvent) => {
+      event.preventDefault()
+      event.returnValue = true
     }
-  }, [entry.key, entry.value, isNew])
+    window.addEventListener('beforeunload', warn)
+    return () => {
+      window.removeEventListener('beforeunload', warn)
+      onDirtyChange?.(false)
+    }
+  }, [dirty, onDirtyChange])
 
-  const value = entry.value ?? ''
-  const isBinary = entry.type === 'binary'
+  function finishEdit() {
+    setText(null)
+    setFile(null)
+    setError('')
+    setName('')
+    setView('preview')
+  }
 
-  // Pretty-print JSON for formatted view
-  let formattedValue = value
-  if (entry.type === 'json') {
+  async function save() {
+    if (!canSave) return
+    const otherDraft = mode === 'file' ? draft !== value : file !== null
+    if (otherDraft && !confirm('Save this value and discard the draft in the other input mode?')) return
+    setSaving(true)
+    onSavingChange?.(true)
+    setError('')
     try {
-      formattedValue = JSON.stringify(JSON.parse(value), null, 2)
-    } catch { /* use raw value */ }
-  }
-
-  function handleTabChange(tab: Tab) {
-    if (isNew) return
-    setActiveTab(tab)
-    if (tab === 'edit') {
-      if (isBinary) {
-        setInputMode('file')
-      } else {
-        const v = entry.type === 'json' ? formattedValue : value
-        setEditValue(v)
-        setEditLang(detectLang(v))
-        setInputMode('text')
-      }
-      setDirty(false)
-      setFileName(null)
-      setFileBytes(null)
+      // Read only the chosen file, once. Selecting another file cannot race
+      // an earlier asynchronous read and replace the intended bytes.
+      const data = mode === 'file' ? await file!.arrayBuffer() : draft
+      await onSave(key, data)
+      finishEdit()
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Could not save this key.')
+    } finally {
+      setSaving(false)
+      onSavingChange?.(false)
     }
   }
 
-  function handleEditChange(v: string) {
-    setEditValue(v)
-    setDirty(true)
+  function cancel() {
+    if (isNew) return onClose()
+    if (!dirty || confirm('Discard unsaved changes to this value?')) finishEdit()
   }
 
-  function handleCopy() {
-    navigator.clipboard.writeText(value)
+  function selectFile(selected: File | undefined) {
+    if (!selected || saving) return
+    setFile(selected)
+    setError('')
   }
-
-  function handleDownload() {
-    // Use raw bytes if available for binary-safe download
-    const data = entry.rawBytes ?? new TextEncoder().encode(value)
-    const blob = new Blob([data], { type: 'application/octet-stream' })
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    a.href = url
-    a.download = entry.key.replace(/\//g, '_')
-    a.click()
-    URL.revokeObjectURL(url)
-  }
-
-  function handleFileSelect(file: File) {
-    const reader = new FileReader()
-    reader.onload = () => {
-      const bytes = reader.result as ArrayBuffer
-      setFileBytes(bytes)
-      setFileName(file.name)
-      setDirty(true)
-    }
-    reader.readAsArrayBuffer(file)
-  }
-
-  function handleSave() {
-    const key = isNew ? newKeyName : entry.key
-    if (!key) return
-    if (inputMode === 'file' && fileBytes) {
-      onSave(key, fileBytes)
-    } else {
-      onSave(key, editValue)
-    }
-  }
-
-  const canSave = isNew
-    ? (!!newKeyName && dirty)
-    : dirty
 
   return (
-    <div className="flex-1 flex flex-col overflow-hidden">
-      {/* Header */}
-      <div className="flex items-center justify-between px-4 py-2 bg-white border-b border-gray-200 shrink-0">
-        <div className="flex items-center gap-3 min-w-0">
-          {isNew ? (
-            <input
-              ref={keyInputRef}
-              type="text"
-              value={newKeyName}
-              onChange={e => setNewKeyName(e.target.value)}
-              placeholder="Enter key name…"
-              className="input-mono text-xs w-52"
-              autoFocus
-            />
-          ) : (
-            <>
-              <span className="font-mono text-xs text-gray-800 truncate font-semibold">{entry.key}</span>
-              {entry.type && <span className={TYPE_BADGE_CLASS[entry.type]}>{TYPE_LABEL[entry.type]}</span>}
-              {entry.size != null && <span className="text-[11px] text-gray-400 shrink-0">{formatSize(entry.size)}</span>}
-            </>
-          )}
-
-          {!isNew && (
-            <div className="tab-group ml-2">
-              <button
-                onClick={() => handleTabChange('formatted')}
-                className={`tab ${activeTab === 'formatted' ? 'tab-active' : ''}`}
-              >
-                Formatted
-              </button>
-              <button
-                onClick={() => handleTabChange('raw')}
-                className={`tab ${activeTab === 'raw' ? 'tab-active' : ''}`}
-              >
-                Raw
-              </button>
-              <button
-                onClick={() => handleTabChange('edit')}
-                className={`tab ${activeTab === 'edit' ? 'tab-active' : ''}`}
-              >
-                Edit
-                {activeTab === 'edit' && !jsonValid && editLang === 'json' && (
-                  <span className="w-1.5 h-1.5 rounded-full bg-red-500" />
-                )}
-              </button>
+    <section aria-label={isNew ? 'Create key' : 'Key details'} className="flex-1 min-w-0 min-h-0 flex flex-col bg-white text-xs text-spin-oxfordblue"
+      onKeyDownCapture={event => {
+        if (editing && (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {
+          event.preventDefault()
+          event.stopPropagation()
+          if (!event.repeat) void save()
+        }
+      }}>
+      <header className="flex items-start gap-1 px-3 py-3 border-b border-[#dce3ee] shrink-0 [&>.btn-icon]:p-1.5">
+        {isNew ? (
+          <label className="flex-1 min-w-0 font-medium">
+            Key name
+            <input autoFocus className="input-mono mt-1.5 w-full text-xs" placeholder="Enter key name…"
+              value={name} onChange={event => { setName(event.target.value); setError('') }} disabled={saving} />
+          </label>
+        ) : (
+          <>
+            <div className="flex-1 min-w-0">
+              <div className="flex items-start gap-1">
+                <h2 className="font-mono font-semibold text-[13px] leading-5 break-all whitespace-pre-wrap max-h-[60px] overflow-y-auto select-all" title={entry.key}>
+                  {entry.key || <span className="font-sans text-slate-500">(empty key)</span>}
+                </h2>
+                <CopyButton text={entry.key} label="Copy key" />
+              </div>
+              <p className="text-slate-500 tabular-nums mt-0.5">
+                {binary ? 'Binary' : json ? 'JSON' : 'UTF-8 text'}
+                {entry.size != null && <span title={entry.size.toLocaleString() + ' bytes'}> · {formatSize(entry.size)}</span>}
+                {dirty && <span className="text-amber-700"> · Unsaved changes</span>}
+              </p>
             </div>
-          )}
-        </div>
-
-        <div className="flex items-center gap-1.5 shrink-0 ml-3">
-          {!isNew && (
-            <>
-              <button onClick={handleDownload} className="btn btn-ghost btn-sm text-gray-400" title="Download">
-                <Download className="w-3 h-3" />
-              </button>
-              {!isBinary && (
-                <button onClick={handleCopy} className="btn btn-ghost btn-sm text-gray-400" title="Copy">
-                  <Copy className="w-3 h-3" />
-                </button>
-              )}
-              <button
-                onClick={() => onDelete(entry.key)}
-                className="btn btn-ghost btn-sm text-gray-400 hover:text-red-600"
-              >
-                <Trash2 className="w-3 h-3" />
-              </button>
-            </>
-          )}
-          {activeTab === 'edit' && (
-            <button
-              onClick={handleSave}
-              disabled={!canSave}
-              className="btn btn-primary btn-sm"
-            >
-              {isNew ? 'Create' : 'Save'}
+            <button type="button" className="btn-ghost btn-icon" title="Download value" aria-label="Download value" onClick={() => download(entry)}>
+              <Download size={14} />
             </button>
-          )}
-          <button
-            className="text-gray-400 hover:text-gray-700 text-base px-1 leading-none shrink-0"
-            onClick={onClose}
-          >
-            ✕
-          </button>
-        </div>
-      </div>
+            <button type="button" className="btn-ghost btn-icon hover:text-red-700" title="Delete key" aria-label="Delete key"
+              disabled={dirty || saving} onClick={() => onDelete(entry.key)}><Trash2 size={14} /></button>
+          </>
+        )}
+        <button type="button" className="btn-ghost btn-icon" disabled={saving} onClick={onClose} title="Close" aria-label="Close key details">
+          <X size={14} />
+        </button>
+      </header>
 
-      {/* Content */}
-      {activeTab === 'formatted' && !isNew && (
-        <div className="flex-1 min-h-0 flex flex-col p-3">
-          {isBinary ? (
-            <div className="flex-1 flex items-center justify-center text-gray-400">
-              <div className="text-center">
-                <p className="text-sm font-medium text-gray-700">Binary data</p>
-                <p className="text-xs text-gray-400 mt-1">{formatSize(entry.size ?? 0)} — use Download to save</p>
-              </div>
-            </div>
-          ) : (
-            <KVCodeEditor
-              value={formattedValue}
-              readOnly
-              language={entry.type === 'json' ? 'json' : 'text'}
-              minHeight="100px"
-            />
-          )}
+      {!isNew && (
+        <div className="flex items-center gap-2 px-3 py-2 shrink-0 border-b border-[#dce3ee]">
+          <div className="tab-group" role="group" aria-label="Stored value">
+            {tabs.map(([id, label]) => {
+              const selected = id === view || (binary && !editing)
+              return <button type="button" className={'tab px-2.5 ' + (selected ? 'tab-active' : 'text-slate-600')}
+                key={id} disabled={saving} aria-pressed={selected} onClick={() => setView(id)}>{label}</button>
+            })}
+          </div>
+          <div className="ml-auto flex items-center gap-2">
+            {!binary && !editing && <CopyButton text={value} label="Copy raw value" />}
+            <button type="button" className={'btn-secondary h-8 px-2 text-xs ' + (editing ? 'bg-slate-50 text-[#087465]' : '')}
+              onClick={() => { if (!editing && !dirty) setMode(initialMode(entry)); setView('edit') }} disabled={saving} aria-pressed={editing}>
+              <Pencil size={14} /> Edit
+            </button>
+          </div>
         </div>
       )}
 
-      {activeTab === 'raw' && !isNew && (
-        <div className="flex-1 min-h-0 overflow-auto p-5 bg-gray-50">
-          {isBinary ? (
-            <div className="text-center text-gray-400 py-8">
-              <p className="text-sm">Binary content cannot be displayed as text.</p>
-              <p className="text-xs mt-1">Use Download to save the raw bytes.</p>
-            </div>
-          ) : (
-            <pre className="text-sm font-mono text-gray-700 whitespace-pre-wrap break-all">{value}</pre>
-          )}
-        </div>
-      )}
-
-      {activeTab === 'edit' && (
-        <div className="flex-1 min-h-0 flex flex-col p-3 gap-2">
-          {/* Input mode toggle */}
-          <div className="flex items-center gap-2 shrink-0">
-            <div className="tab-group">
-              <button
-                onClick={() => { setInputMode('text'); setFileName(null); setFileBytes(null) }}
-                className={`tab ${inputMode === 'text' ? 'tab-active' : ''}`}
-              >
-                Text
-              </button>
-              <button
-                onClick={() => setInputMode('file')}
-                className={`tab ${inputMode === 'file' ? 'tab-active' : ''}`}
-              >
-                <Upload className="w-3 h-3" />
-                File
-              </button>
-            </div>
-            {inputMode === 'text' && (
-              <div className="tab-group">
-                <button
-                  onClick={() => setEditLang('json')}
-                  className={`tab ${editLang === 'json' ? 'tab-active' : ''}`}
-                >
-                  JSON
+      {editing ? (
+        <div className="flex-1 min-h-0 flex flex-col p-3 gap-3 overflow-y-auto">
+          <div className="flex items-center justify-between gap-2">
+            <div className="tab-group" role="group" aria-label="Value input">
+              {(['json', 'text', 'file'] as const).map(id => (
+                <button type="button" key={id} aria-pressed={mode === id} disabled={saving} onClick={() => { setMode(id); setError('') }}
+                  className={'tab px-3 ' + (mode === id ? 'tab-active' : 'text-slate-600')}>
+                  {{ json: 'JSON', text: 'Text', file: 'File' }[id]}
                 </button>
-                <button
-                  onClick={() => setEditLang('text')}
-                  className={`tab ${editLang === 'text' ? 'tab-active' : ''}`}
-                >
-                  Plain
-                </button>
-              </div>
+              ))}
+            </div>
+            {mode === 'json' && (
+              <button type="button" disabled={!!problem || saving} className="btn-ghost text-xs px-2" title="Format JSON" onClick={() => {
+                try { setText(formatJson(draft)); setError('') }
+                catch (e) { setError((e as Error).message) }
+              }}>
+                <Braces size={14} /> Format
+              </button>
             )}
           </div>
-
-          {inputMode === 'text' ? (
-            <div className="flex-1 min-h-0 flex flex-col">
-              <KVCodeEditor
-                value={editValue}
-                onChange={handleEditChange}
-                language={editLang}
-                minHeight="100px"
-                onValidationChange={editLang === 'json' ? setJsonValid : undefined}
-              />
-            </div>
+          {mode === 'file' ? (
+            <>
+              <button type="button" disabled={saving} className="flex-1 min-h-32 flex flex-col items-center justify-center gap-2 p-4 border border-dashed border-slate-300 rounded-lg hover:bg-slate-50"
+                onClick={() => fileInput.current?.click()} onDragOver={event => event.preventDefault()}
+                onDrop={event => { event.preventDefault(); selectFile(event.dataTransfer.files[0]) }}>
+                <Upload size={18} className="text-[#087465]" />
+                <span className="font-medium break-all">{file ? file.name : 'Drop a file or click to browse'}</span>
+                <span className="text-slate-500">{file ? formatSize(file.size) + ' · Choose another file' : 'The file contents will be stored as bytes.'}</span>
+              </button>
+              <input ref={fileInput} type="file" className="hidden" onChange={event => selectFile(event.target.files?.[0])} />
+            </>
           ) : (
-            <div className="flex-1 flex flex-col items-center justify-center">
-              <div
-                onClick={() => fileInputRef.current?.click()}
-                onDrop={e => { e.preventDefault(); if (e.dataTransfer.files[0]) handleFileSelect(e.dataTransfer.files[0]) }}
-                onDragOver={e => e.preventDefault()}
-                className="border-2 border-dashed border-gray-200 rounded-14 p-8 text-center cursor-pointer hover:border-gray-300 hover:bg-gray-50 transition-colors w-full max-w-sm"
-              >
-                <Upload className="w-8 h-8 mx-auto text-gray-300 mb-3" />
-                {fileName ? (
-                  <>
-                    <p className="text-sm font-medium text-gray-700 break-all px-2">{fileName}</p>
-                    <p className="text-xs text-gray-400 mt-1">{formatSize(fileBytes?.byteLength ?? 0)}</p>
-                  </>
-                ) : (
-                  <>
-                    <p className="text-sm font-medium text-gray-600">Drop a file here</p>
-                    <p className="text-xs text-gray-400 mt-1">or click to browse</p>
-                  </>
-                )}
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  className="hidden"
-                  onChange={e => { if (e.target.files?.[0]) handleFileSelect(e.target.files[0]) }}
-                />
-              </div>
+            <div className="flex-1 min-h-32 flex flex-col">
+              <KVCodeEditor value={draft} language={mode} readOnly={saving} onChange={value => { setText(value); setError('') }} />
             </div>
           )}
+          {(error || problem) && <p role="alert" className="text-red-700 break-words max-h-24 overflow-auto shrink-0">{error || problem}</p>}
+          <div className="flex items-center gap-2">
+            {mode !== 'file' && <span className="text-slate-500 tabular-nums">
+              {formatSize(new TextEncoder().encode(draft).byteLength)}
+              {mode === 'json' && !problem && <span className="text-[#087465]"> · Valid JSON</span>}
+            </span>}
+            <button type="button" disabled={saving} className="btn-ghost text-xs ml-auto" onClick={cancel}>Cancel</button>
+            <button type="button" disabled={!canSave} className="btn-primary text-xs" onClick={save} aria-keyshortcuts="Control+S Meta+S">
+              {saving ? 'Saving…' : isNew ? 'Create' : 'Save'}
+            </button>
+          </div>
         </div>
+      ) : view === 'bytes' || binary ? (
+        entry.rawBytes && <BytePreview buffer={entry.rawBytes} />
+      ) : view === 'preview' && json ? (
+        <JsonPreview text={value} />
+      ) : (
+        <pre tabIndex={0} aria-label="Stored text" className="flex-1 p-4 leading-6 overflow-auto whitespace-pre-wrap [overflow-wrap:anywhere] [font-variant-ligatures:none]">
+          {value || <span className="text-slate-500 font-sans">Empty value</span>}
+        </pre>
       )}
-    </div>
+    </section>
   )
 }

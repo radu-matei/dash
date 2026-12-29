@@ -17,7 +17,16 @@ import (
 )
 
 // PublishFunc is the callback signature for publishing a log line to the SSE hub.
-type PublishFunc func(component, subStream, line string)
+type LogRecord struct {
+	Component string
+	SubStream string
+	Line      string
+	Timestamp time.Time
+	TraceID   string
+	SpanID    string
+}
+
+type PublishFunc func(LogRecord)
 
 // LogsReceiver receives OTLP/HTTP log exports and publishes each record to the
 // SSE hub via the publish callback.  It follows the same patterns as Receiver
@@ -142,7 +151,22 @@ func (r *LogsReceiver) processRL(rl *logspb.ResourceLogs) {
 				continue
 			}
 
-			r.publish(comp, sub, line)
+			ts := time.Now()
+			if lr.TimeUnixNano > 0 {
+				ts = time.Unix(0, int64(lr.TimeUnixNano))
+			} else if lr.ObservedTimeUnixNano > 0 {
+				ts = time.Unix(0, int64(lr.ObservedTimeUnixNano))
+			}
+			// A reused worker can emit a log outside any request context.
+			// Never link it to a span by component or timestamp alone.
+			record := LogRecord{Component: comp, SubStream: sub, Line: line, Timestamp: ts}
+			if traceID := hex.EncodeToString(lr.TraceId); len(lr.TraceId) == 16 && !isZeroHex(traceID) {
+				record.TraceID = traceID
+				if spanID := hex.EncodeToString(lr.SpanId); len(lr.SpanId) == 8 && !isZeroHex(spanID) {
+					record.SpanID = spanID
+				}
+			}
+			r.publish(record)
 		}
 	}
 }

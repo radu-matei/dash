@@ -6,12 +6,14 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/BurntSushi/toml"
 	"github.com/spinframework/dash/internal/config"
@@ -60,6 +62,53 @@ func kvStoresHandler(cfg *config.AppConfig, cfgMu *sync.RWMutex) http.HandlerFun
 	}
 }
 
+// Spin store labels are kebab-case or snake_case. Keys, on the other
+// hand, are arbitrary UTF-8. Never interpret a key as part of the route.
+var kvStoreName = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
+
+func kvTargetPath(u *url.URL) (string, bool) {
+	rest, ok := strings.CutPrefix(u.EscapedPath(), "/api/kv/stores/")
+	rawStore, route, _ := strings.Cut(rest, "/")
+	store, err := url.PathUnescape(rawStore)
+	if !ok || err != nil || !kvStoreName.MatchString(store) {
+		return "", false
+	}
+	base := "/internal/kv-explorer/api/stores/" + store
+	var key string
+	if u.RawQuery != "" {
+		// Browser URL parsing normalizes standalone "." and ".." segments,
+		// even percent-encoded. A present ?key= also distinguishes the empty
+		// key from a request to list the store.
+		q, err := url.ParseQuery(u.RawQuery)
+		if err != nil || route != "keys" || len(q) != 1 || len(q["key"]) != 1 {
+			return "", false
+		}
+		key = q.Get("key")
+	} else {
+		if route == "" || route == "keys" || route == "keys/" {
+			return base, true
+		}
+		rawKey, ok := strings.CutPrefix(route, "keys/")
+		if !ok {
+			return "", false
+		}
+		key, err = url.PathUnescape(rawKey)
+		if err != nil {
+			return "", false
+		}
+	}
+	if !utf8.ValidString(key) {
+		return "", false
+	}
+	// The guest decodes one escaped path segment. Keep literal plus signs
+	// intact even for older guests that use form-style decoding.
+	escaped := strings.ReplaceAll(url.PathEscape(key), "+", "%2B")
+	if key == "." || key == ".." {
+		escaped = strings.Repeat("%2E", len(key))
+	}
+	return base + "/keys/" + escaped, true
+}
+
 // kvProxyHandler proxies KV explorer API requests to the injected Rust
 // component running inside the Spin app. Values are transferred as raw bytes
 // (no JSON wrapping, no base64) for binary-safe round-trips.
@@ -69,7 +118,7 @@ func kvStoresHandler(cfg *config.AppConfig, cfgMu *sync.RWMutex) http.HandlerFun
 // GET    /api/kv/stores/{s}/keys/{k}   → GET  /internal/kv-explorer/api/stores/{s}/keys/{k} (raw bytes)
 // PUT    /api/kv/stores/{s}/keys/{k}   → POST /internal/kv-explorer/api/stores/{s}/keys/{k} (raw bytes in body)
 // DELETE /api/kv/stores/{s}/keys/{k}   → DELETE /internal/kv-explorer/api/stores/{s}/keys/{k}
-func kvProxyHandler(runner *process.Runner) http.HandlerFunc {
+func kvProxyHandler(runner interface{ ListenAddr() string }) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		addr := runner.ListenAddr()
 		if addr == "" {
@@ -77,32 +126,11 @@ func kvProxyHandler(runner *process.Runner) http.HandlerFunc {
 			return
 		}
 
-		// Map /api/kv/stores/{store}/keys[/{key}] → /internal/kv-explorer/api/stores/{store}[/keys/{key}]
-		rest := strings.TrimPrefix(r.URL.Path, "/api/kv/stores/")
-		if rest == r.URL.Path {
+		targetPath, ok := kvTargetPath(r.URL)
+		if !ok {
 			jsonErr(w, http.StatusBadRequest, "invalid KV path")
 			return
 		}
-
-		parts := strings.SplitN(rest, "/keys", 2)
-		storeName := parts[0]
-		if storeName == "" {
-			jsonErr(w, http.StatusBadRequest, "store name required")
-			return
-		}
-
-		var targetPath string
-		keyPart := ""
-		if len(parts) > 1 {
-			keyPart = parts[1] // "" or "/{key}"
-		}
-
-		if keyPart == "" || keyPart == "/" {
-			targetPath = "/internal/kv-explorer/api/stores/" + storeName
-		} else {
-			targetPath = "/internal/kv-explorer/api/stores/" + storeName + "/keys" + keyPart
-		}
-
 		targetURL := strings.TrimRight(addr, "/") + targetPath
 
 		// PUT from dashboard → POST to Spin component
@@ -157,6 +185,15 @@ func statusHandler(runner *process.Runner) http.HandlerFunc {
 	}
 }
 
+// The overview is polled on every page. Only the explicit /api/vars
+// inspector should receive the value of a secret.
+type overviewVariable struct {
+	Key    string  `json:"key"`
+	Source string  `json:"source"`
+	Secret bool    `json:"secret"`
+	Value  *string `json:"value,omitempty"`
+}
+
 // appHandler returns the full application structure (components, triggers, vars, status).
 func appHandler(cfg *config.AppConfig, cfgMu *sync.RWMutex, runner *process.Runner, allowMutations bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -173,24 +210,34 @@ func appHandler(cfg *config.AppConfig, cfgMu *sync.RWMutex, runner *process.Runn
 		// [variables]) are intentionally excluded — they are component-level
 		// bindings, not app-level declarations available to wire to other components.
 		varKeys := make([]string, 0, len(cfg.Variables))
+		overview := make([]overviewVariable, 0, len(cfg.Variables))
 		for _, v := range cfg.Variables {
-			if v.Declared {
-				varKeys = append(varKeys, v.Key)
+			if !v.Declared {
+				continue
 			}
+			varKeys = append(varKeys, v.Key)
+			entry := overviewVariable{Key: v.Key, Source: v.Source, Secret: v.Secret}
+			if !v.Secret && !v.Unset {
+				entry.Value = &v.Value
+			}
+			overview = append(overview, entry)
 		}
 
 		jsonOK(w, map[string]interface{}{
-			"name":           cfg.Name,
-			"description":    cfg.Description,
-			"status":         runner.Status().String(),
-			"error":          runner.LastError(),
-			"components":     cfg.Components,
-			"triggers":       cfg.Triggers,
-			"varCount":       len(varKeys), // only declared [variables] entries
-			"variableKeys":   varKeys,
-			"listenAddr":     listenAddr,
-			"allowMutations": allowMutations,
-			"hasKV":          hasKVStores(cfg),
+			"name":              cfg.Name,
+			"runtime":           cfg.Runtime,
+			"description":       cfg.Description,
+			"status":            runner.Status().String(),
+			"error":             runner.LastError(),
+			"components":        cfg.Components,
+			"targets":           cfg.Targets,
+			"triggers":          cfg.Triggers,
+			"varCount":          len(varKeys), // only declared [variables] entries
+			"variableKeys":      varKeys,
+			"overviewVariables": overview,
+			"listenAddr":        listenAddr,
+			"allowMutations":    allowMutations,
+			"hasKV":             hasKVStores(cfg),
 		})
 	}
 }
@@ -255,111 +302,111 @@ func addComponentHandler(opts *Options, cfgMu *sync.RWMutex) http.HandlerFunc {
 			return
 		}
 
-	var req struct {
-		Template string            `json:"template"`
-		Name     string            `json:"name"`
-		// Values contains all template parameter values keyed by parameter ID
-		// (e.g. {"http-path": "/api/...", "http-router": "hono"}).
-		// The special key "http-path" is handled separately for route validation.
-		Values  map[string]string `json:"values"`
-		Private bool              `json:"private"` // true → { private = true } route
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		jsonErr(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
-		return
-	}
-	if req.Template == "" || req.Name == "" {
-		jsonErr(w, http.StatusBadRequest, "template and name are required")
-		return
-	}
-	if !validIdentifier(req.Name) {
-		jsonErr(w, http.StatusBadRequest, "name must be lowercase letters, digits, and hyphens only (no spaces)")
-		return
-	}
-	if req.Values == nil {
-		req.Values = map[string]string{}
-	}
-
-	// Detect whether this is an HTTP template by checking for http-path in
-	// the template parameters (more reliable than template name prefix).
-	httpRoute := req.Values["http-path"]
-	isHTTP := httpRoute != "" || req.Private || isHTTPTemplate(req.Template)
-
-	// Validate the HTTP route (only required for non-private HTTP templates).
-	if isHTTP && !req.Private {
-		if httpRoute == "" {
-			jsonErr(w, http.StatusBadRequest, "http-path is required for HTTP templates (e.g. /api/...)")
+		var req struct {
+			Template string `json:"template"`
+			Name     string `json:"name"`
+			// Values contains all template parameter values keyed by parameter ID
+			// (e.g. {"http-path": "/api/...", "http-router": "hono"}).
+			// The special key "http-path" is handled separately for route validation.
+			Values  map[string]string `json:"values"`
+			Private bool              `json:"private"` // true → { private = true } route
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			jsonErr(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
 			return
 		}
-		if !strings.HasPrefix(httpRoute, "/") {
-			jsonErr(w, http.StatusBadRequest, "http-path must start with /")
+		if req.Template == "" || req.Name == "" {
+			jsonErr(w, http.StatusBadRequest, "template and name are required")
 			return
 		}
-	}
+		if !validIdentifier(req.Name) {
+			jsonErr(w, http.StatusBadRequest, "name must be lowercase letters, digits, and hyphens only (no spaces)")
+			return
+		}
+		if req.Values == nil {
+			req.Values = map[string]string{}
+		}
 
-	// Guard: component name must be unique.
-	cfgMu.RLock()
-	for _, c := range opts.Cfg.Components {
-		if c.ID == req.Name {
-			cfgMu.RUnlock()
-			jsonErr(w, http.StatusConflict,
-				fmt.Sprintf("component %q already exists in spin.toml", req.Name))
-			return
-		}
-	}
-	// Guard: public HTTP route must not conflict with an existing trigger route.
-	if isHTTP && !req.Private && httpRoute != "" {
-		for _, t := range opts.Cfg.Triggers {
-			if t.Type == "http" && t.Route == httpRoute {
-				cfgMu.RUnlock()
-				jsonErr(w, http.StatusConflict,
-					fmt.Sprintf("HTTP route %q is already used by component %q — choose a different route", httpRoute, t.Component))
+		// Detect whether this is an HTTP template by checking for http-path in
+		// the template parameters (more reliable than template name prefix).
+		httpRoute := req.Values["http-path"]
+		isHTTP := httpRoute != "" || req.Private || isHTTPTemplate(req.Template)
+
+		// Validate the HTTP route (only required for non-private HTTP templates).
+		if isHTTP && !req.Private {
+			if httpRoute == "" {
+				jsonErr(w, http.StatusBadRequest, "http-path is required for HTTP templates (e.g. /api/...)")
+				return
+			}
+			if !strings.HasPrefix(httpRoute, "/") {
+				jsonErr(w, http.StatusBadRequest, "http-path must start with /")
 				return
 			}
 		}
-	}
-	cfgMu.RUnlock()
 
-	// For private HTTP endpoints, spin add needs a temporary placeholder route
-	// (it cannot write { private = true } itself).  We patch spin.toml
-	// immediately after spin add completes.
-	if req.Private {
-		req.Values["http-path"] = "/_dash_private_" + req.Name + "_"
-	}
-
-	// Build the `spin add` command. Pass all template parameter values as
-	// --value key=value pairs, and use --accept-defaults for any not supplied.
-	args := []string{"add", "-t", req.Template, req.Name, "--accept-defaults", "--no-vcs"}
-	for k, v := range req.Values {
-		if v != "" {
-			args = append(args, "--value", k+"="+v)
+		// Guard: component name must be unique.
+		cfgMu.RLock()
+		for _, c := range opts.Cfg.Components {
+			if c.ID == req.Name {
+				cfgMu.RUnlock()
+				jsonErr(w, http.StatusConflict,
+					fmt.Sprintf("component %q already exists in spin.toml", req.Name))
+				return
+			}
 		}
-	}
+		// Guard: public HTTP route must not conflict with an existing trigger route.
+		if isHTTP && !req.Private && httpRoute != "" {
+			for _, t := range opts.Cfg.Triggers {
+				if t.Type == "http" && t.Route == httpRoute {
+					cfgMu.RUnlock()
+					jsonErr(w, http.StatusConflict,
+						fmt.Sprintf("HTTP route %q is already used by component %q — choose a different route", httpRoute, t.Component))
+					return
+				}
+			}
+		}
+		cfgMu.RUnlock()
+
+		// For private HTTP endpoints, spin add needs a temporary placeholder route
+		// (it cannot write { private = true } itself).  We patch spin.toml
+		// immediately after spin add completes.
+		if req.Private {
+			req.Values["http-path"] = "/_dash_private_" + req.Name + "_"
+		}
+
+		// Build the `spin add` command. Pass all template parameter values as
+		// --value key=value pairs, and use --accept-defaults for any not supplied.
+		args := []string{"add", "-t", req.Template, req.Name, "--accept-defaults", "--no-vcs"}
+		for k, v := range req.Values {
+			if v != "" {
+				args = append(args, "--value", k+"="+v)
+			}
+		}
 
 		cmd := exec.Command(opts.SpinBin, args...)
 		cmd.Dir = opts.Dir
 		cmd.Env = append(os.Environ(), "NO_COLOR=1")
 
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		jsonErr(w, http.StatusInternalServerError,
-			fmt.Sprintf("spin add failed: %v\n%s", err, strings.TrimSpace(string(out))))
-		return
-	}
-
-	// For private endpoints, rewrite the placeholder route to { private = true }.
-	if req.Private {
-		if patchErr := config.PatchRouteToPrivate(opts.Dir, req.Name); patchErr != nil {
+		out, err := cmd.CombinedOutput()
+		if err != nil {
 			jsonErr(w, http.StatusInternalServerError,
-				fmt.Sprintf("spin add succeeded but could not patch private route: %v", patchErr))
+				fmt.Sprintf("spin add failed: %v\n%s", err, strings.TrimSpace(string(out))))
 			return
 		}
-	}
 
-	// Reload cfg so /api/app reflects the new component immediately.
-	cfgMu.Lock()
-	_ = opts.Cfg.Reload(opts.EnvOverrides, opts.CliOverrides)
-	cfgMu.Unlock()
+		// For private endpoints, rewrite the placeholder route to { private = true }.
+		if req.Private {
+			if patchErr := config.PatchRouteToPrivate(opts.Dir, req.Name); patchErr != nil {
+				jsonErr(w, http.StatusInternalServerError,
+					fmt.Sprintf("spin add succeeded but could not patch private route: %v", patchErr))
+				return
+			}
+		}
+
+		// Reload cfg so /api/app reflects the new component immediately.
+		cfgMu.Lock()
+		_ = opts.Cfg.Reload(opts.EnvOverrides, opts.CliOverrides)
+		cfgMu.Unlock()
 
 		// Run `spin build` in the background, streaming output to the log hub,
 		// then restart `spin up` so the new component is live.
@@ -448,11 +495,11 @@ func addBindingHandler(opts *Options, cfgMu *sync.RWMutex) http.HandlerFunc {
 			return
 		}
 
-	var req struct {
-		ComponentID string `json:"componentId"`
-		Type        string `json:"type"`      // "kv" | "sqlite" | "ai" | "outbound-host"
-		StoreName   string `json:"storeName"` // store / db / model name or URL pattern
-	}
+		var req struct {
+			ComponentID string `json:"componentId"`
+			Type        string `json:"type"`      // "kv" | "sqlite" | "ai" | "outbound-host"
+			StoreName   string `json:"storeName"` // store / db / model name or URL pattern
+		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			jsonErr(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
 			return
@@ -531,6 +578,11 @@ func buildAndRestartHandler(opts *Options) http.HandlerFunc {
 // the SSE hub) and, on success, restarts the Spin process. It is intended to
 // be called inside a goroutine so callers remain non-blocking.
 func runBuildAndRestart(opts *Options, label string) {
+	if !opts.Runner.BeginBuild() {
+		opts.Hub.Publish("system", "A build is already in progress.")
+		return
+	}
+	defer opts.Runner.EndBuild()
 	opts.Hub.Publish("system", label)
 
 	// Stop the running Spin process before building so the dashboard status
@@ -648,7 +700,7 @@ func removeBindingHandler(opts *Options, cfgMu *sync.RWMutex) http.HandlerFunc {
 
 		var req struct {
 			ComponentID string `json:"componentId"`
-			Type        string `json:"type"`      // "kv" or "sqlite"
+			Type        string `json:"type"` // "kv" or "sqlite"
 			StoreName   string `json:"storeName"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {

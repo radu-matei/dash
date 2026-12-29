@@ -1,477 +1,433 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { useNavigate, useSearchParams } from 'react-router-dom'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { Link, useLocation, useNavigationType, useSearchParams } from 'react-router-dom'
 import {
-  Activity, AlertCircle, ArrowUpDown, Copy, Check, GitCompareArrows,
-  ExternalLink, FlaskConical, Pause, Search, X,
+  Activity, AlertCircle, ArrowUpDown, GitCompareArrows,
+  ExternalLink, FlaskConical, Globe, Maximize2, Minimize2, Play, Workflow, X,
 } from 'lucide-react'
-import { getApp, type AppInfo } from '../../api/client'
+import { LiveButton, PageTitle, SearchField } from '../Workspace'
+import { testLink } from '../http-testing/suite'
+import { useAppStore } from '../../store/appContext'
 import ComponentTabs from '../ComponentTabs'
-import type { TraceGroup } from './types'
-import { buildColorMap, buildRouteMap, groupTraces, fmtTime } from './traceUtils'
+import { buildColorMap, buildRouteMap, groupTraces, hasHttpRoot, isExplorerTrace, fmtTime, traceCallCounts, traceSummary, matchesSpan } from './traceUtils'
 import { useTracePolling } from './useTracePolling'
 import TraceList from './TraceList'
 import Waterfall from './Waterfall'
 import RelatedLogs from './RelatedLogs'
 import DurationChart from './DurationChart'
 import TraceComparison from './TraceComparison'
+import CopyButton from '../CopyButton'
+import './traces.css'
 
-// ─── Copy button helper ──────────────────────────────────────────────────────
-
-function CopyButton({ text, label }: { text: string; label?: string }) {
-  const [copied, setCopied] = useState(false)
-  const copy = () => {
-    navigator.clipboard.writeText(text)
-    setCopied(true)
-    setTimeout(() => setCopied(false), 1000)
-  }
-  return (
-    <button
-      onClick={e => { e.stopPropagation(); copy() }}
-      className="inline-flex items-center gap-1 text-gray-400 hover:text-gray-600 transition-colors"
-      title={label ? `Copy ${label}` : 'Copy'}
-    >
-      {copied
-        ? <Check className="w-3 h-3 text-green-500" />
-        : <Copy className="w-3 h-3" />
-      }
-    </button>
-  )
-}
-
-// ─── Main component ──────────────────────────────────────────────────────────
+const TEST_FILTERS = ['from', 'to', 'label', 'only', 'live']
 
 export default function TraceViewer() {
-  const [searchParams, setSearchParams] = useSearchParams()
-  const { allSpans, error, paused, setPaused } = useTracePolling()
-  const [appInfo, setAppInfo]     = useState<AppInfo | null>(null)
-  const [selected, setSelected]   = useState<string | null>(null)
-  const [filter, setFilter]       = useState('')
-  const [errorsOnly, setErrorsOnly] = useState(() => searchParams.get('errors') === '1')
-  const [sortBy, setSortBy]       = useState<'recent' | 'longest'>('recent')
+  const { app, colors } = useAppStore()
+  const [params, setParams] = useSearchParams()
+  const { key: locationKey } = useLocation()
+  const navigation = useNavigationType()
+  const { allSpans, ready, error, paused, setPaused } = useTracePolling()
+  const filter = params.get('search') ?? ''
+  const [longest, setLongest] = useState(false)
   const [compareMode, setCompareMode] = useState(false)
   const [compareTraces, setCompareTraces] = useState<[string, string] | null>(null)
-
-  // Time-window filter from URL (used by HTTP Tests "View Traces" links).
-  const timeFrom  = searchParams.get('from') ? Number(searchParams.get('from')) : null
-  const timeTo    = searchParams.get('to')   ? Number(searchParams.get('to'))   : null
-  const timeLabel = searchParams.get('label') ?? null
-  const hasTimeFilter = timeFrom !== null && timeTo !== null
-
-  const clearTimeFilter = () => {
-    setSearchParams(prev => {
-      const next = new URLSearchParams(prev)
-      next.delete('from')
-      next.delete('to')
-      next.delete('label')
-      return next
-    }, { replace: true })
-  }
   const [activeTab, setActiveTab] = useState<'waterfall' | 'logs'>('waterfall')
-  const [selectedSpanId, setSelectedSpanId] = useState<string | null>(null)
-  const [listHeight, setListHeight] = useState(192) // px – resizable trace-list height
+  const [listHeight, setListHeight] = useState(180)
+  const [expanded, setExpanded] = useState(false)
   const containerRef = useRef<HTMLDivElement>(null)
-  const isDragging = useRef(false)
-  const dragStartY = useRef(0)
-  const dragStartH = useRef(0)
-  const navigate = useNavigate()
 
-  // Auto-pause when a trace is selected, resume when deselected.
-  const prevSelected = useRef<string | null>(null)
-  useEffect(() => {
-    if (selected && !prevSelected.current) {
-      setPaused(true)
-    } else if (!selected && prevSelected.current) {
-      setPaused(false)
+  // Keep the address bar authoritative, including when the command palette
+  // navigates between two views of this same page.
+  const selected = params.get('trace')
+  const selectedSpanId = params.get('span')
+  const selection = new URLSearchParams()
+  if (selected) selection.set('trace', selected)
+  if (selectedSpanId) selection.set('span', selectedSpanId)
+  const compFilter = params.get('component') || ''
+  const errorsOnly = params.get('errors') === '1'
+  const requestsOnly = params.get('requests') === '1'
+  const timeFrom = Number(params.get('from'))
+  const timeTo = Number(params.get('to'))
+  const timeLabel = params.get('label')
+  const hasTimeFilter = !!params.get('from') && !!params.get('to') && Number.isFinite(timeFrom) && Number.isFinite(timeTo)
+  const exactTrace = params.get('only') === '1' ? selected : null
+  const filtered = filter || errorsOnly || requestsOnly || compFilter !== '' || hasTimeFilter || exactTrace
+
+  function updateParams(changes: Record<string, string | null>, remove: string[] = []) {
+    const next = new URLSearchParams(params)
+    for (const key of remove) next.delete(key)
+    for (const [k, v] of Object.entries(changes)) {
+      if (v === null) next.delete(k)
+      else next.set(k, v)
     }
-    prevSelected.current = selected
-  }, [selected, setPaused])
+    setParams(next, { replace: true })
+  }
 
-  // Drag-to-resize the trace list / detail-panel split.
-  // Min 0 so the detail panel can take the full height.
-  useEffect(() => {
-    const onMove = (e: MouseEvent) => {
-      if (!isDragging.current) return
-      const delta = e.clientY - dragStartY.current
-      const maxH = (containerRef.current?.clientHeight ?? 800) - 6
-      setListHeight(Math.max(0, Math.min(maxH, dragStartH.current + delta)))
-    }
-    const onUp = () => { isDragging.current = false; document.body.style.cursor = '' }
-    window.addEventListener('mousemove', onMove)
-    window.addEventListener('mouseup', onUp)
-    return () => { window.removeEventListener('mousemove', onMove); window.removeEventListener('mouseup', onUp) }
-  }, [])
+  function clearFilters() {
+    updateParams({}, ['search', 'errors', 'requests', 'component', ...TEST_FILTERS])
+  }
 
-  // Fetch app manifest once to build the route→component map.
-  useEffect(() => {
-    getApp().then(setAppInfo).catch(() => {})
-  }, [])
-
-  const routeMap = useMemo(() => buildRouteMap(appInfo), [appInfo])
-  const colorMap = useMemo(() => buildColorMap(allSpans), [allSpans])
-
-  const [compFilter, setCompFilterRaw] = useState(() => searchParams.get('component') ?? 'all')
-
-  const setCompFilter = useCallback((tab: string) => {
-    setCompFilterRaw(tab)
-    setSearchParams(prev => {
-      const next = new URLSearchParams(prev)
-      if (tab === 'all') next.delete('component')
-      else next.set('component', tab)
-      return next
-    }, { replace: true })
-  }, [setSearchParams])
-
-  useEffect(() => {
-    const comp = searchParams.get('component')
-    if (comp && comp !== compFilter) setCompFilterRaw(comp)
-    else if (!comp && compFilter !== 'all') setCompFilterRaw('all')
-  }, [searchParams])
-
+  const routeMap = useMemo(() => buildRouteMap(app), [app])
+  const colorMap = useMemo(() => buildColorMap(allSpans, colors), [allSpans, colors])
   const allGrouped = useMemo(() => groupTraces(allSpans, routeMap), [allSpans, routeMap])
-
+  const calls = useMemo(() => traceCallCounts(allSpans, app), [allSpans, app])
+  const includeExplorer = params.get('explorer') === '1' || compFilter === 'dash-kv-explorer'
+  const explorerCount = useMemo(() => allGrouped.filter(isExplorerTrace).length, [allGrouped])
+  const visible = useMemo(() => includeExplorer ? allGrouped : allGrouped.filter(t =>
+    !isExplorerTrace(t) || t.traceId === selected
+  ), [allGrouped, includeExplorer, selected])
   const traceComponents = useMemo(() => {
     const set = new Set<string>()
-    for (const t of allGrouped) for (const c of t.components) set.add(c)
+    for (const t of visible) for (const c of t.components) set.add(c)
+    if (compFilter !== '') set.add(compFilter)
     return Array.from(set).sort()
-  }, [allGrouped])
+  }, [visible, compFilter])
 
   const traces = useMemo(() => {
-    let all = allGrouped
-    if (hasTimeFilter) {
-      all = all.filter(t => t.startMs >= timeFrom! && t.startMs <= timeTo!)
-    }
-    if (errorsOnly) all = all.filter(t => t.hasErrors)
-    if (compFilter !== 'all') all = all.filter(t => t.components.has(compFilter))
-    if (filter) {
-      const q = filter.toLowerCase()
-      all = all.filter(t =>
-        t.rootName.toLowerCase().includes(q) ||
-        t.component.toLowerCase().includes(q) ||
-        Array.from(t.components).some(c => c.toLowerCase().includes(q)) ||
-        t.traceId.includes(q) ||
-        t.spans.some(s =>
-          s.name?.toLowerCase().includes(q) ||
-          Object.entries(s.attrs ?? {}).some(([k, v]) =>
-            k.toLowerCase().includes(q) || String(v).toLowerCase().includes(q)
-          ) ||
-          (s.events ?? []).some(ev =>
-            ev.name?.toLowerCase().includes(q) ||
-            Object.values(ev.attrs ?? {}).some(v => String(v).toLowerCase().includes(q))
-          )
-        )
-      )
-    }
-    if (sortBy === 'longest') {
-      all = [...all].sort((a, b) => b.durationMs - a.durationMs)
-    }
-    return all
-  }, [allGrouped, filter, errorsOnly, hasTimeFilter, timeFrom, timeTo, compFilter, sortBy])
+    const q = filter.trim().toLowerCase()
+    const match = (value: string) => value.toLowerCase().includes(q)
+    const result = visible.filter(t =>
+      (!exactTrace || t.traceId === exactTrace) &&
+      (!hasTimeFilter || (t.startMs >= timeFrom && t.startMs <= timeTo)) &&
+      (!errorsOnly || t.hasErrors) &&
+      (!requestsOnly || hasHttpRoot(t)) &&
+      (compFilter === '' || t.components.has(compFilter)) &&
+      (!q || match(t.rootName) || match(t.traceId) || [...t.components].some(match) ||
+        t.spans.some(span => matchesSpan(span, q)))
+    )
+    if (longest) result.sort((a, b) => b.durationMs - a.durationMs)
+    return result
+  }, [visible, filter, errorsOnly, requestsOnly, hasTimeFilter, timeFrom, timeTo, compFilter, longest, exactTrace])
 
-  // Auto-select the first trace when arriving via a time-window deep link.
-  const autoSelectedRef = useRef(false)
+  // Older test runs link to a time window instead of an exact trace ID.
+  const autoSelected = useRef('')
   useEffect(() => {
-    if (hasTimeFilter && traces.length > 0 && !autoSelectedRef.current) {
-      autoSelectedRef.current = true
-      setSelected(traces[0].traceId)
+    const key = timeFrom + '/' + timeTo
+    if (!hasTimeFilter || autoSelected.current === key || !traces.length) return
+    autoSelected.current = key
+    if (!selected) updateParams({ trace: traces[0].traceId })
+  }, [hasTimeFilter, timeFrom, timeTo, traces, selected])
+
+  useEffect(() => {
+    setActiveTab('waterfall')
+    if (!selected) setExpanded(false)
+  }, [selected, selectedSpanId])
+
+  // Local filters replace the current URL. Opening a destination from the
+  // command palette, a link or history must also leave comparison mode.
+  useEffect(() => {
+    if (navigation !== 'REPLACE' || selected) {
+      setCompareMode(false)
+      setCompareTraces(null)
     }
-  }, [hasTimeFilter, traces])
+    if (navigation !== 'REPLACE') {
+      setActiveTab('waterfall')
+    }
+  }, [locationKey, navigation, selected])
 
-  const selectedTrace = useMemo(() => traces.find(t => t.traceId === selected) ?? null, [traces, selected])
-  const maxDuration   = useMemo(() => Math.max(...traces.map(t => t.durationMs), 1), [traces])
-  const errorCount    = traces.filter(t => t.hasErrors).length
+  // Keep collecting late spans during inspection unless the user pauses the feed.
+  const selectedTrace = allGrouped.find(t => t.traceId === selected)
+  const test = selectedTrace?.spans.find(span => span.name.startsWith('Hurl ') && span.attrs?.['test.file'])?.attrs
+  const operation = selectedTrace?.httpMethod && selectedTrace.httpPath
+    ? selectedTrace.httpMethod + ' ' + selectedTrace.httpPath.split(/[?#]/)[0]
+    : selectedTrace?.rootName
+  const hidden = selectedTrace && !traces.includes(selectedTrace)
+  const maxDuration = Math.max(...traces.map(t => t.durationMs), Number.EPSILON)
+  const callCount = traces.reduce((count, trace) => count + (calls.get(trace.traceId) ?? 0), 0)
+  const errorCount = traces.filter(t => t.hasErrors).length
+  const compareA = compareTraces && allGrouped.find(t => t.traceId === compareTraces[0])
+  const compareB = compareTraces && allGrouped.find(t => t.traceId === compareTraces[1])
+  const hasDetail = !!(selectedTrace || (compareA && compareB))
+  const fullHeight = expanded && !!selectedTrace
+  // Keep the waterfall reachable on phones in either orientation.
+  const compactDetail = hasDetail ? 'trace-list-only' : ''
 
-  const openInLogs = (trace: TraceGroup) => {
-    const params = new URLSearchParams({
-      from: String(trace.startMs - 500),
-      to:   String(trace.endMs + 500),
-      label: trace.rootName,
-    })
-    navigate(`/logs?${params}`)
-  }
-
-  const handleSelect = (traceId: string | null) => {
+  function selectTrace(traceId: string | null) {
     if (compareMode && traceId) {
       setCompareTraces(prev => {
-        if (!prev) return [traceId, ''] as [string, string]
-        if (prev[0] === traceId) return null // deselect
-        return [prev[0], traceId]
+        if (!prev) return [traceId, '']
+        if (prev[0] === traceId) return null
+        return [prev[0], prev[1] === traceId ? '' : traceId]
       })
       return
     }
-    setSelected(traceId)
-    setSelectedSpanId(null)
-    setActiveTab('waterfall')
+    updateParams({ trace: traceId, span: null }, !traceId && exactTrace ? TEST_FILTERS : [])
   }
 
-  const exitCompareMode = () => {
-    setCompareMode(false)
+  function toggleCompare() {
+    if (!compareMode) selectTrace(null)
+    setCompareMode(!compareMode)
     setCompareTraces(null)
   }
 
-  const compareTraceA = compareTraces?.[0] ? traces.find(t => t.traceId === compareTraces[0]) ?? null : null
-  const compareTraceB = compareTraces?.[1] ? traces.find(t => t.traceId === compareTraces[1]) ?? null : null
+  function resize(height: number) {
+    const maximum = Math.max(0, (containerRef.current?.clientHeight ?? 800) - 240)
+    setListHeight(Math.max(0, Math.min(height, maximum)))
+  }
 
   return (
-    <div className="flex flex-col h-full overflow-hidden bg-white">
-      {/* ── Toolbar ──────────────────────────────────────────── */}
-      <div className="page-header shrink-0">
-        <div className="flex items-center gap-3">
-          <h1 className="page-title">Traces</h1>
-          {traces.length > 0 && (
-            <>
-              <span className="badge badge-gray badge-sm rounded-full">{traces.length}</span>
-              {errorCount > 0 && <span className="badge badge-red badge-sm rounded-full">{errorCount} with errors</span>}
-              <DurationChart traces={traces} />
-            </>
-          )}
-        </div>
-        <div className="flex items-center gap-2">
-          {/* Sort / Errors / Compare — segment control */}
-          <div className="tab-group">
-            <button
-              onClick={() => setSortBy(s => s === 'recent' ? 'longest' : 'recent')}
-              className={`tab ${sortBy === 'longest' ? 'tab-active' : ''}`}
-            >
-              <ArrowUpDown className="w-3.5 h-3.5" />
-              {sortBy === 'longest' ? 'Longest first' : 'Most recent'}
-            </button>
-
-            <button
-              onClick={() => setErrorsOnly(v => !v)}
-              className={`tab ${errorsOnly ? 'tab-active' : ''}`}
-            >
-              <AlertCircle className="w-3.5 h-3.5" />
-              Errors only
-              {errorsOnly && <span className="ml-1 font-semibold">✓</span>}
-            </button>
-
-            <button
-              onClick={() => compareMode ? exitCompareMode() : (setCompareMode(true), setSelected(null))}
-              className={`tab ${compareMode ? 'tab-active' : ''}`}
-              title={compareMode ? 'Exit compare mode' : 'Compare two traces'}
-            >
-              <GitCompareArrows className="w-3.5 h-3.5" />
-              {compareMode ? 'Comparing' : 'Compare'}
-            </button>
-          </div>
-
-          <div className="relative">
-            <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-gray-400" />
-            <input
-              className="input text-xs py-1 pl-8 h-8 w-56"
-              placeholder="Search traces…"
-              value={filter}
-              onChange={e => setFilter(e.target.value)}
-            />
-          </div>
-
-          {/* Live / Pause toggle */}
-          <div className="tab-group">
-            <button
-              onClick={() => setPaused(false)}
-              className={`tab ${!paused ? 'tab-active' : ''}`}
-              title="Live updates"
-            >
-              <span className="relative flex h-2 w-2">
-                <span className={`absolute inline-flex h-full w-full rounded-full bg-green-400 ${!paused ? 'animate-ping opacity-75' : 'opacity-0'}`} />
-                <span className="relative inline-flex rounded-full h-2 w-2 bg-green-500" />
-              </span>
-              Live
-            </button>
-            <button
-              onClick={() => setPaused(true)}
-              className={`tab ${paused ? 'tab-active' : ''}`}
-              title="Pause live updates"
-            >
-              <Pause className="w-3.5 h-3.5" />
-              Paused
-            </button>
-          </div>
-        </div>
-      </div>
-
-      {error && (
-        <div className="mx-4 mt-3 p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700 flex items-center gap-2 shrink-0">
-          <AlertCircle className="w-4 h-4 shrink-0" />{error}
-        </div>
-      )}
-
-      {hasTimeFilter && (
-        <div className="mx-4 mt-3 p-3 bg-blue-50 border border-blue-200 rounded-lg text-xs text-blue-800 flex items-center gap-2 shrink-0">
-          <FlaskConical className="w-4 h-4 shrink-0 text-blue-500" />
-          <span className="flex-1">
-            Showing traces from{' '}
-            {timeLabel ? <strong>{timeLabel}</strong> : 'test run'}
-            {' '}({fmtTime(timeFrom!)} — {fmtTime(timeTo!)})
-            {traces.length > 0
-              ? <> · <strong>{traces.length}</strong> trace{traces.length !== 1 ? 's' : ''}</>
-              : ' · waiting for traces…'
-            }
-          </span>
-          <button
-            onClick={clearTimeFilter}
-            className="btn-secondary text-xs h-6 px-2 shrink-0"
-          >
-            <X className="w-3 h-3" /> Show all
-          </button>
-        </div>
-      )}
-
-      {traceComponents.length > 0 && (
-        <ComponentTabs
-          componentIds={traceComponents}
-          activeTab={compFilter}
-          onTabChange={setCompFilter}
-          allTab={{ label: 'All components' }}
-          trailing={<>{traces.length} trace{traces.length !== 1 ? 's' : ''}</>}
+    <div className="workspace trace-workspace" data-inspecting={hasDetail}
+      onKeyDown={e => {
+        if (e.key !== 'Escape' || e.defaultPrevented || !e.currentTarget.contains(e.target as Node)) return
+        if (compareMode) toggleCompare()
+        else if (selected && selectedSpanId) updateParams({ span: null })
+        else if (selected) selectTrace(null)
+      }}>
+      <header className="workspace-header">
+        <PageTitle icon={Activity} tone="teal">Traces</PageTitle>
+        {ready && <span className="text-[13px] tabular-nums text-[var(--muted)]" aria-label="Visible traces">
+          {traces.length}{traces.length !== visible.length && ` of ${visible.length}`}
+        </span>}
+        {callCount > 0 && <span className="trace-call-total" title="All component calls in the matching traces, including internal calls">
+          {callCount} {callCount === 1 ? 'call' : 'calls'}
+        </span>}
+        {errorCount > 0 && <span className="badge-red trace-errors">{errorCount} with errors</span>}
+        <div className="trace-chart"><DurationChart traces={traces} /></div>
+        <SearchField
+          label="Search traces"
+          placeholder="Search traces, spans, IDs…"
+          value={filter}
+          onChange={search => {
+            setExpanded(false)
+            updateParams({ search: search || null })
+          }}
+          className={`trace-search ml-auto ${compactDetail}`}
         />
-      )}
-
-      {/* Compare mode banner */}
-      {compareMode && (
-        <div className="mx-4 mt-3 p-3 bg-purple-50 border border-purple-200 rounded-lg text-xs text-purple-800 flex items-center gap-2 shrink-0">
-          <GitCompareArrows className="w-4 h-4 shrink-0 text-purple-500" />
-          <span className="flex-1">
-            {!compareTraces || !compareTraces[1]
-              ? <>Select <strong>two traces</strong> to compare. {compareTraces?.[0] ? 'Pick a second trace.' : 'Pick the first trace.'}</>
-              : <>Comparing <strong>Trace A</strong> vs <strong>Trace B</strong></>
-            }
-          </span>
-          <button onClick={exitCompareMode} className="btn-secondary text-xs h-6 px-2 shrink-0">
-            <X className="w-3 h-3" /> Exit
-          </button>
-        </div>
-      )}
-
-      {traces.length === 0 ? (
-        <div className="flex-1 flex flex-col items-center justify-center text-gray-400 gap-3">
-          <Activity className="w-10 h-10 opacity-25" />
-          <p className="text-sm">
-            {errorsOnly ? 'No traces with errors.' : 'No traces yet — make requests to your Spin app.'}
-          </p>
-        </div>
-      ) : (
-        <div ref={containerRef} className="flex-1 flex flex-col overflow-hidden min-h-0">
-
-          {/* ── Trace list ──────────────────────────────────────── */}
-          <div
-            className={`overflow-y-auto shrink-0 ${selectedTrace || (compareTraceA && compareTraceB) ? 'border-b border-gray-200' : 'flex-1'}`}
-            style={selectedTrace || (compareTraceA && compareTraceB) ? { height: listHeight } : undefined}
+        <div className="trace-actions">
+          <button
+            onClick={toggleCompare}
+            aria-pressed={compareMode}
+            className={`btn-secondary trace-filter ${compactDetail}`}
+            title={compareMode ? 'Exit compare mode' : 'Compare two traces'}
           >
-            <TraceList
-              traces={traces}
-              selected={compareMode ? null : selected}
-              colorMap={colorMap}
-              compFilter={compFilter}
-              maxDuration={maxDuration}
-              onSelect={handleSelect}
-              compareSelection={compareTraces}
+            <GitCompareArrows size={15} />
+            <span className="max-[450px]:sr-only">{compareMode ? 'Comparing' : 'Compare'}</span>
+          </button>
+          <LiveButton paused={paused} disabled={!ready} onToggle={() => setPaused(!paused)} />
+        </div>
+      </header>
+
+      <div className="workspace-card">
+        {!fullHeight && <div className={`trace-filters ${compactDetail}`}>
+          {traceComponents.length > 0 && (
+            <ComponentTabs
+              componentIds={traceComponents}
+              activeTab={compFilter}
+              onTabChange={component => updateParams({ component: component || null })}
+              allTab={{ label: 'All components' }}
             />
-          </div>
-
-          {/* ── Resize handle ────────────────────────────────────── */}
-          {(selectedTrace || (compareTraceA && compareTraceB)) && (
-            <div
-              className="h-1.5 shrink-0 cursor-row-resize bg-gray-200 hover:bg-spin-oxfordblue/20 active:bg-spin-oxfordblue/30 transition-colors duration-150 flex items-center justify-center group"
-              onMouseDown={e => {
-                isDragging.current = true
-                dragStartY.current = e.clientY
-                dragStartH.current = listHeight
-                document.body.style.cursor = 'row-resize'
-                e.preventDefault()
-              }}
+          )}
+          <div className="trace-actions">
+            <button
+              onClick={() => updateParams({ errors: errorsOnly ? null : '1' })}
+              aria-pressed={errorsOnly}
+              aria-label="Errors only" className="btn-secondary trace-filter trace-filter-error"
             >
-              <div className="w-10 h-0.5 rounded-full bg-gray-300 group-hover:bg-spin-oxfordblue/40 transition-colors duration-150" />
-            </div>
-          )}
+              <AlertCircle size={14} /> <span>Errors<span className="trace-filter-extra"> only</span></span>
+            </button>
+            <button
+              onClick={() => updateParams({ requests: requestsOnly ? null : '1' })}
+              aria-pressed={requestsOnly}
+              aria-label="HTTP roots only" className="btn-secondary trace-filter"
+              title="Show incoming HTTP requests, including those with an upstream parent outside Dash"
+            >
+              <Globe size={14} /> <span>HTTP roots<span className="trace-filter-extra"> only</span></span>
+            </button>
+            {explorerCount > 0 && <button
+              onClick={() => updateParams({ explorer: includeExplorer ? null : '1',
+                component: compFilter === 'dash-kv-explorer' ? null : compFilter || null })}
+              aria-pressed={includeExplorer}
+              className="btn-secondary trace-filter trace-filter-kv"
+              title="Include the dashboard’s own KV Explorer requests"
+            >Include KV Explorer ({explorerCount})</button>}
+            <button onClick={() => setLongest(!longest)} className="btn-ghost"
+              title={longest ? 'Sort by start time' : 'Sort by elapsed time'}>
+              <ArrowUpDown size={14} />
+              {longest ? 'Longest first' : 'Most recent'}
+            </button>
+          </div>
+        </div>}
 
-          {/* ── Compare panel ────────────────────────────────────── */}
-          {compareMode && compareTraceA && compareTraceB && (
-            <div className="flex-1 flex flex-col overflow-hidden min-h-0">
-              <div className="flex items-center justify-between px-4 py-2 bg-white border-b border-gray-200 shrink-0">
-                <div className="flex items-center gap-3">
-                  <GitCompareArrows className="w-4 h-4 text-purple-600 shrink-0" />
-                  <span className="text-sm font-semibold text-gray-900">Trace Comparison</span>
-                </div>
-                <button className="text-gray-400 hover:text-gray-700 text-base px-1" onClick={exitCompareMode}>✕</button>
+        {error && (
+          <div role="alert" className="flex items-center gap-2 px-4 py-2 text-xs bg-red-50 text-red-800 shrink-0">
+            <AlertCircle className="w-4 h-4 shrink-0" />{error}
+          </div>
+        )}
+        {(hasTimeFilter || exactTrace) && (
+          <div className="px-4 py-2 bg-sky-50 border-b border-sky-100 text-xs text-sky-900 flex items-center gap-2 shrink-0">
+            <FlaskConical className="w-4 h-4 shrink-0" />
+            <span className="flex-1 truncate">
+              Showing traces from <strong>{timeLabel || 'test run'}</strong>
+              {exactTrace ? ' · exact trace ID' : <> ({fmtTime(timeFrom)} – {fmtTime(timeTo)})</>}
+            </span>
+            {test && <Link className="text-teal-800 hover:underline font-medium shrink-0"
+              to={testLink(test['test.file'], test['test.run_id'])}>Test result →</Link>}
+            <button onClick={() => updateParams({}, TEST_FILTERS)} className="btn-secondary text-xs h-7 px-2 shrink-0">
+              <X className="w-3 h-3" /> Show all
+            </button>
+          </div>
+        )}
+        {compareMode && (
+          <div className="px-4 py-2 bg-teal-50 border-b border-teal-100 text-[13px] text-teal-900 flex items-center gap-2 shrink-0">
+            <GitCompareArrows className="w-4 h-4 shrink-0" />
+            <span className="flex-1">
+              {compareA && compareB ? 'Comparing A and B' : compareA ? 'Select a second trace.' : 'Select two traces to compare.'}
+            </span>
+            <button onClick={toggleCompare} className="btn-secondary text-xs h-7 px-2 shrink-0">
+              <X className="w-3 h-3" /> Exit
+            </button>
+          </div>
+        )}
+
+        {selected && ready && !selectedTrace && (
+          <div role="status" className="flex items-center gap-2 px-4 py-2 text-xs bg-amber-50 text-amber-900">
+            <span className="truncate">Trace {selected} is unavailable. It may still be arriving or outside the retained history.</span>
+            <button onClick={() => selectTrace(null)} className="btn-secondary text-xs h-7 px-2 ml-auto shrink-0">Dismiss</button>
+          </div>
+        )}
+
+        {traces.length === 0 && !hasDetail ? (
+          <div className="trace-empty" role="status">
+            <Activity size={21} />
+            {!ready ? 'Loading traces…' : filtered ? <>
+              <strong>No traces match these filters.</strong>
+              <button onClick={clearFilters} className="btn-secondary">Clear filters</button>
+            </> : paused ? <>
+              <strong>Live updates are paused.</strong>
+              <button onClick={() => setPaused(false)} className="btn-secondary"><Play size={14} /> Resume</button>
+            </> : <>
+              <strong>{error ? 'Traces unavailable' : 'Waiting for traces'}</strong>
+              {!error && <p>Send a request to your application to see its trace.</p>}
+            </>}
+          </div>
+        ) : (
+          <div ref={containerRef} className="flex-1 flex flex-col overflow-hidden min-h-0">
+            {!fullHeight && traces.length > 0 && (
+              <div
+                className={`flex flex-col min-h-0 shrink-0 ${hasDetail ? 'border-b border-slate-200' : 'flex-1'} ${compactDetail}`}
+                style={hasDetail ? { maxHeight: `min(${listHeight}px, 40%)` } : undefined}
+              >
+                <TraceList
+                  key={JSON.stringify([filter, compFilter, errorsOnly, requestsOnly, includeExplorer, timeFrom, timeTo, exactTrace, longest])}
+                  traces={traces}
+                  calls={calls}
+                  selected={compareMode ? null : selected}
+                  colorMap={colorMap}
+                  compFilter={compFilter}
+                  maxDuration={maxDuration}
+                  onSelect={selectTrace}
+                  compareSelection={compareTraces}
+                />
               </div>
-              <TraceComparison traceA={compareTraceA} traceB={compareTraceB} colorMap={colorMap} />
-            </div>
-          )}
+            )}
 
-          {/* ── Detail panel ─────────────────────────────────────── */}
-          {!compareMode && selectedTrace && (
-            <div className="flex-1 flex flex-col overflow-hidden min-h-0">
+            {hidden && (
+              <div className="flex items-center gap-2 px-4 py-1.5 bg-amber-50 border-y border-amber-100 text-xs text-amber-800 shrink-0">
+                <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                <span className="flex-1">Current filters exclude the open trace.</span>
+                <button onClick={clearFilters} className="btn-secondary text-xs h-7 px-2 shrink-0">Clear filters</button>
+              </div>
+            )}
 
-              {/* Detail header + tabs */}
-              <div className="flex items-center justify-between px-4 py-2 bg-white border-b border-gray-200 shrink-0">
-                <div className="flex items-center gap-3 min-w-0">
-                  <Activity className="w-4 h-4 text-blue-600 shrink-0" />
-                  <span className="text-sm font-semibold text-gray-900 truncate">{selectedTrace.rootName}</span>
-                  {selectedTrace.hasErrors && <span className="badge badge-red badge-sm rounded-full shrink-0">ERROR</span>}
-                  <span className="text-xs text-gray-400 shrink-0">{selectedTrace.spanCount} spans</span>
-                  <div className="hidden lg:flex items-center gap-1 shrink-0">
-                    <code className="text-xs text-gray-400 font-mono">{selectedTrace.traceId.slice(0, 16)}…</code>
-                    <CopyButton text={selectedTrace.traceId} label="trace ID" />
+            {hasDetail && !fullHeight && traces.length > 0 && (
+              <div
+                role="separator" aria-label="Resize trace list" aria-orientation="horizontal"
+                aria-valuenow={listHeight} aria-valuemax={Math.max(listHeight, containerRef.current?.clientHeight ?? 0)}
+                tabIndex={0}
+                className={`h-2.5 shrink-0 touch-none cursor-row-resize bg-[var(--surface)] border-b border-[var(--line)] hover:bg-teal-50 flex items-center justify-center ${compactDetail}`}
+                onPointerDown={e => e.currentTarget.setPointerCapture(e.pointerId)}
+                onPointerMove={e => {
+                  if (e.currentTarget.hasPointerCapture(e.pointerId) && containerRef.current) {
+                    resize(e.clientY - containerRef.current.getBoundingClientRect().top)
+                  }
+                }}
+                onKeyDown={e => {
+                  if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+                    e.preventDefault()
+                    resize(listHeight + (e.key === 'ArrowUp' ? -40 : 40))
+                  }
+                }}
+              >
+                <div className="w-10 h-0.5 rounded-full bg-slate-300" />
+              </div>
+            )}
+
+            {compareMode && compareA && compareB && (
+              <TraceComparison traceA={compareA} traceB={compareB} colorMap={colorMap} />
+            )}
+            {!compareMode && selectedTrace && (
+              <div className="flex-1 flex flex-col overflow-y-auto min-h-0">
+                <div className="trace-heading">
+                  <div className="trace-identity">
+                    <h2 className="text-[15px] font-semibold text-[var(--ink)] line-clamp-2 [overflow-wrap:anywhere]" title={operation}>{operation}</h2>
+                    {selectedTrace.hasErrors && activeTab === 'logs' && <span className="badge-red badge-sm">Error</span>}
+                    {selectedTrace.incomplete && <span className="badge-amber badge-sm" title="No root span received">Incomplete</span>}
+                    {selectedTrace.clientRoot && <span className="badge-gray badge-sm" title="The trace starts at a client operation. No parent handler was exported.">Client · caller unknown</span>}
+                    <code className="trace-id text-xs text-[var(--muted)] shrink-0" title={selectedTrace.traceId}>{selectedTrace.traceId.slice(0, 8)}…</code>
+                    <CopyButton text={selectedTrace.traceId} label="Copy trace ID" />
                   </div>
-
-                  {/* Tabs */}
-                  <div className="tab-group ml-2">
-                    {([['waterfall', 'Waterfall'], ['logs', 'Related Logs']] as const).map(([tab, label]) => (
+                  <div className="tab-group">
+                    {([['waterfall', 'Waterfall'], ['logs', 'Related logs']] as const).map(([tab, label]) => (
                       <button
-                        key={tab}
-                        onClick={() => setActiveTab(tab)}
-                        className={`tab ${activeTab === tab ? 'tab-active' : ''}`}
-                      >
-                        {label}
-                      </button>
+                        key={tab} onClick={() => setActiveTab(tab)} aria-pressed={activeTab === tab} aria-label={label}
+                        className={`tab px-2 ${activeTab === tab ? 'tab-active' : ''}`}
+                      >{tab === 'logs' ? <><span className="max-sm:hidden">{label}</span><span className="sm:hidden">Logs</span></> : label}</button>
                     ))}
                   </div>
-                </div>
-
-                <div className="flex items-center gap-2">
-                  {/* Open in Logs page */}
+                  <div className="trace-actions">
+                    <CopyButton
+                      text={traceSummary(selectedTrace, app, selectedSpanId)} label="Copy summary" showLabel
+                      title="Copy IDs, component names, timing and errors. Excludes URLs, raw attributes and logs."
+                    />
+                    {test && !hasTimeFilter && !exactTrace && <Link
+                      className="btn-secondary text-xs h-8 px-2 whitespace-nowrap"
+                      to={testLink(test['test.file'], test['test.run_id'])}
+                      aria-label="Test result" title={'View test result for ' + test['test.file']}
+                    >
+                      <FlaskConical size={15} /><span className="trace-action-label">Test result</span>
+                    </Link>}
+                    {calls.has(selectedTrace.traceId) && <Link
+                      className="btn-secondary text-xs h-8 px-2 whitespace-nowrap"
+                      to={'/app?' + selection}
+                      aria-label="Show on map" title={selectedSpanId ? 'Locate this span on the application map' : 'Isolate this trace on the application map'}
+                    >
+                      <Workflow size={15} /><span className="trace-action-label">Map</span>
+                    </Link>}
+                    <Link
+                      className="btn-secondary text-xs h-8 px-2 whitespace-nowrap"
+                      to={'/logs?' + selection}
+                      aria-label="View in Logs" title="View logs for this trace"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      <span className="trace-action-label">View in Logs</span>
+                    </Link>
+                  </div>
                   <button
-                    className="btn-secondary text-xs h-7 px-2"
-                    onClick={() => openInLogs(selectedTrace)}
-                    title="View logs during this trace in the Logs page"
-                  >
-                    <ExternalLink className="w-3 h-3" />
-                    View in Logs
+                    className={`btn-ghost btn-icon ${compactDetail}`}
+                    aria-label={expanded ? 'Show trace list' : 'Expand trace'}
+                    onClick={() => setExpanded(!expanded)}
+                    title={expanded ? 'Show trace list' : 'Expand trace'}
+                  >{expanded ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}</button>
+                  <button className="btn-ghost btn-icon" title="Close trace" aria-label="Close trace" onClick={() => selectTrace(null)}>
+                    <X className="w-4 h-4" />
                   </button>
-                  <button className="text-gray-400 hover:text-gray-700 text-base px-1" onClick={() => setSelected(null)}>✕</button>
                 </div>
-              </div>
 
-              {/* Waterfall tab */}
-              {activeTab === 'waterfall' && (
-                <div className="flex-1 flex flex-col overflow-hidden min-h-0">
+                {activeTab === 'waterfall' ? (
                   <Waterfall
+                    key={selectedTrace.traceId}
                     trace={selectedTrace}
                     colorMap={colorMap}
                     selectedSpanId={selectedSpanId}
-                    onSelectSpan={id => setSelectedSpanId(id)}
+                    onSelectSpan={span => updateParams({ span })}
                   />
-                </div>
-              )}
-
-              {/* Related logs tab */}
-              {activeTab === 'logs' && (
-                <div className="flex-1 flex flex-col overflow-hidden min-h-0">
-                  <div className="px-4 py-2 bg-gray-50 border-b border-gray-100 text-xs text-gray-500 shrink-0">
-                    Logs with timestamps between{' '}
-                    <strong>{fmtTime(selectedTrace.startMs)}</strong>
-                    {' '}and{' '}
-                    <strong>{fmtTime(selectedTrace.endMs)}</strong>
-                    {' '}(±500ms buffer)
-                  </div>
+                ) : (
                   <RelatedLogs trace={selectedTrace} />
-                </div>
-              )}
-            </div>
-          )}
-        </div>
-      )}
+                )}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
     </div>
   )
 }

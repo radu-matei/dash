@@ -17,10 +17,10 @@ import (
 type VarEntry struct {
 	Key      string `json:"key"`
 	Value    string `json:"value"`
-	Source   string `json:"source"`   // "spin.toml" | ".env"
+	Source   string `json:"source"`   // "spin.toml" | ".env" | "SPIN_VARIABLE" | "--variable"
 	Secret   bool   `json:"secret"`   // true when declared secret = true in spin.toml
 	Declared bool   `json:"declared"` // true only when the variable is declared in [variables]
-	                                  // false for entries synthesised from component bindings
+	Unset    bool   `json:"-"`        // no default or override, distinct from an explicit empty string
 }
 
 // TriggerInfo is a normalised trigger entry.
@@ -41,24 +41,32 @@ type TriggerInfo struct {
 
 // ComponentInfo is a normalised component entry.
 type ComponentInfo struct {
-	ID                   string            `json:"id"`
-	Description          string            `json:"description,omitempty"`
-	Source               string            `json:"source"`
-	SourceDigest         string            `json:"sourceDigest,omitempty"` // sha256:... for remote URL sources
-	SourceSize           int64             `json:"sourceSize,omitempty"`   // bytes, 0 for remote URLs
-	AllowedOutboundHosts []string          `json:"allowedOutboundHosts,omitempty"`
-	KeyValueStores       []string          `json:"keyValueStores,omitempty"`
-	SQLiteDatabases      []string          `json:"sqliteDatabases,omitempty"`
-	AIModels             []string          `json:"aiModels,omitempty"`
-	Variables            map[string]string `json:"variables,omitempty"`
-	Environment          map[string]string `json:"environment,omitempty"`
-	Files                []FileMount       `json:"files,omitempty"`
-	Build                *BuildConfig      `json:"build,omitempty"`
-	Triggers             []TriggerInfo     `json:"triggers,omitempty"`
+	SourcePackage  string                `json:"sourcePackage,omitempty"`
+	SourceVersion  string                `json:"sourceVersion,omitempty"`
+	SourceRegistry string                `json:"sourceRegistry,omitempty"`
+	Dependencies   []ComponentDependency `json:"dependencies,omitempty"`
+	// nil inherits [application].targets, an explicit [] disables them.
+	Targets              *[]TargetEnvironment `json:"targets,omitempty"`
+	ID                   string               `json:"id"`
+	Description          string               `json:"description,omitempty"`
+	Source               string               `json:"source"`
+	SourceDigest         string               `json:"sourceDigest,omitempty"` // sha256:... for remote URL sources
+	SourceSize           int64                `json:"sourceSize,omitempty"`   // bytes, 0 for remote URLs
+	AllowedOutboundHosts []string             `json:"allowedOutboundHosts,omitempty"`
+	KeyValueStores       []string             `json:"keyValueStores,omitempty"`
+	SQLiteDatabases      []string             `json:"sqliteDatabases,omitempty"`
+	AIModels             []string             `json:"aiModels,omitempty"`
+	Variables            map[string]string    `json:"variables,omitempty"`
+	Environment          map[string]string    `json:"environment,omitempty"`
+	Files                []FileMount          `json:"files,omitempty"`
+	Build                *BuildConfig         `json:"build,omitempty"`
+	Triggers             []TriggerInfo        `json:"triggers,omitempty"`
 }
 
 // AppConfig holds the full parsed Spin application metadata.
 type AppConfig struct {
+	Runtime RuntimeInfo
+	Targets []TargetEnvironment
 	// Dir is the directory containing spin.toml. Set by Load().
 	Dir         string
 	Name        string
@@ -82,6 +90,7 @@ func ApplyOverrides(cfg *AppConfig, overrides map[string]string, source string) 
 			if cfg.Variables[i].Key == k {
 				cfg.Variables[i].Value = v
 				cfg.Variables[i].Source = source
+				cfg.Variables[i].Unset = false
 				applied = true
 				break
 			}
@@ -108,6 +117,7 @@ func (cfg *AppConfig) Reload(envOverrides, cliOverrides map[string]string) error
 	ApplyOverrides(fresh, envOverrides, "SPIN_VARIABLE")
 	ApplyOverrides(fresh, cliOverrides, "--variable")
 
+	cfg.Targets = fresh.Targets
 	cfg.Name = fresh.Name
 	cfg.Description = fresh.Description
 	cfg.Variables = fresh.Variables
@@ -123,7 +133,7 @@ func (cfg *AppConfig) Reload(envOverrides, cliOverrides map[string]string) error
 func Load(dir string) (*AppConfig, error) {
 	tomlPath := fmt.Sprintf("%s/spin.toml", dir)
 
-	appName, appDesc, rawVars, components, triggers, err := decodeSpinTOML(tomlPath)
+	appName, appDesc, rawVars, components, triggers, targets, err := decodeSpinTOML(tomlPath)
 	if err != nil {
 		return nil, fmt.Errorf("reading spin.toml: %w", err)
 	}
@@ -136,18 +146,18 @@ func Load(dir string) (*AppConfig, error) {
 	if err != nil && !os.IsNotExist(err) {
 		return nil, fmt.Errorf("reading .env: %w", err)
 	}
-	for _, entry := range envEntries {
-		updated := false
-		for i, v := range vars {
-			if v.Key == entry.Key {
-				vars[i].Value = entry.Value
-				vars[i].Source = ".env"
-				updated = true
-				break
-			}
+	// Match Spin's default environment provider first. Keep bare keys as
+	// a fallback for existing dashboard users, independent of file order.
+	// Only update declared variables so a secret keeps its manifest flag.
+	for i, v := range vars {
+		value, ok := envEntries["SPIN_VARIABLE_"+strings.ToUpper(v.Key)]
+		if !ok {
+			value, ok = envEntries[v.Key]
 		}
-		if !updated {
-			vars = append(vars, entry)
+		if ok {
+			vars[i].Value = value
+			vars[i].Source = ".env"
+			vars[i].Unset = false
 		}
 	}
 
@@ -186,8 +196,10 @@ func Load(dir string) (*AppConfig, error) {
 		}
 	}
 
+	resolveTargetDefinitions(dir, targets, components)
 	return &AppConfig{
 		Dir:         dir,
+		Targets:     targets,
 		Name:        appName,
 		Description: appDesc,
 		Variables:   vars,
@@ -206,6 +218,7 @@ func decodeSpinTOML(path string) (
 	variables map[string]map[string]interface{},
 	components []ComponentInfo,
 	triggers []TriggerInfo,
+	targets []TargetEnvironment,
 	err error,
 ) {
 	var raw map[string]interface{}
@@ -217,6 +230,7 @@ func decodeSpinTOML(path string) (
 	// ── Application section ──────────────────────────────────────────────────
 	if appRaw, ok := raw["application"]; ok {
 		if appMap := toMap(appRaw); appMap != nil {
+			targets = extractTargets(appMap["targets"])
 			name = strVal(appMap["name"])
 			description = strVal(appMap["description"])
 		}
@@ -244,30 +258,30 @@ func decodeSpinTOML(path string) (
 	if trigRaw, ok := raw["trigger"]; ok {
 		if trigMap := toMap(trigRaw); trigMap != nil {
 			for trigType, entries := range trigMap {
-			for _, entry := range toSlice(entries) {
-				if em := toMap(entry); em != nil {
-					// route may be a string ("/foo/...") or a table ({ private = true }).
-					route := ""
-					private := false
-					if routeRaw, ok := em["route"]; ok {
-						if s, ok := routeRaw.(string); ok {
-							route = s
-						} else if routeMap := toMap(routeRaw); routeMap != nil {
-							if p, _ := routeMap["private"].(bool); p {
-								private = true
+				for _, entry := range toSlice(entries) {
+					if em := toMap(entry); em != nil {
+						// route may be a string ("/foo/...") or a table ({ private = true }).
+						route := ""
+						private := false
+						if routeRaw, ok := em["route"]; ok {
+							if s, ok := routeRaw.(string); ok {
+								route = s
+							} else if routeMap := toMap(routeRaw); routeMap != nil {
+								if p, _ := routeMap["private"].(bool); p {
+									private = true
+								}
 							}
 						}
+						triggers = append(triggers, TriggerInfo{
+							Type:      trigType,
+							Route:     route,
+							Channel:   strVal(em["channel"]),
+							Address:   strVal(em["address"]),
+							Component: strVal(em["component"]),
+							Private:   private,
+						})
 					}
-					triggers = append(triggers, TriggerInfo{
-						Type:      trigType,
-						Route:     route,
-						Channel:   strVal(em["channel"]),
-						Address:   strVal(em["address"]),
-						Component: strVal(em["component"]),
-						Private:   private,
-					})
 				}
-			}
 			}
 		}
 	}
@@ -327,7 +341,7 @@ func extractComponent(id string, dm map[string]interface{}, trigsByComponent map
 		case string:
 			source = sv
 		case map[string]interface{}:
-			source = strVal(sv["url"])
+			source = displayURL(strVal(sv["url"]))
 			sourceDigest = strVal(sv["digest"])
 		}
 	}
@@ -373,7 +387,18 @@ func extractComponent(id string, dm map[string]interface{}, trigsByComponent map
 		}
 	}
 
+	sourceDef := toMap(dm["source"])
+	var targets *[]TargetEnvironment
+	if raw, ok := dm["targets"]; ok {
+		override := extractTargets(raw)
+		targets = &override
+	}
 	return ComponentInfo{
+		SourcePackage:        strVal(sourceDef["package"]),
+		SourceVersion:        strVal(sourceDef["version"]),
+		SourceRegistry:       strVal(sourceDef["registry"]),
+		Targets:              targets,
+		Dependencies:         extractDependencies(dm),
 		ID:                   id,
 		Description:          strVal(dm["description"]),
 		Source:               source,
@@ -395,9 +420,11 @@ func extractComponent(id string, dm map[string]interface{}, trigsByComponent map
 func buildVarEntries(variables map[string]map[string]interface{}) []VarEntry {
 	vars := make([]VarEntry, 0, len(variables))
 	for key, def := range variables {
+		value, hasDefault := def["default"].(string)
 		vars = append(vars, VarEntry{
 			Key:      key,
-			Value:    strVal(def["default"]),
+			Value:    value,
+			Unset:    !hasDefault,
 			Source:   "spin.toml",
 			Secret:   boolVal(def["secret"]),
 			Declared: true, // came from [variables] — a true app-level declaration
@@ -409,14 +436,14 @@ func buildVarEntries(variables map[string]map[string]interface{}) []VarEntry {
 
 // ─── .env parser ─────────────────────────────────────────────────────────────
 
-func parseEnvFile(path string) ([]VarEntry, error) {
+func parseEnvFile(path string) (map[string]string, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = f.Close() }()
 
-	var entries []VarEntry
+	entries := make(map[string]string)
 	scanner := bufio.NewScanner(f)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -434,7 +461,7 @@ func parseEnvFile(path string) ([]VarEntry, error) {
 				(val[0] == '\'' && val[len(val)-1] == '\'')) {
 			val = val[1 : len(val)-1]
 		}
-		entries = append(entries, VarEntry{Key: key, Value: val, Source: ".env"})
+		entries[key] = val
 	}
 	return entries, scanner.Err()
 }

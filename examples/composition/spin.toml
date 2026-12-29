@@ -1,0 +1,27 @@
+spin_manifest_version = 2
+
+[application]
+name = "checkout"
+description = "Checkout calls a pricing component through a typed Wasm import."
+version = "0.1.0"
+
+[[trigger.http]]
+route = "/..."
+component = "checkout"
+
+[component.checkout]
+source = "target/wasm32-wasip2/release/checkout.wasm"
+
+[component.checkout.dependencies]
+"shop:cart/pricing" = { component = "pricing" }
+
+[component.checkout.build]
+command = "cargo build --locked --release --target wasm32-wasip2 -p checkout"
+watch = ["src/**/*.rs", "wit/*.wit", "Cargo.toml"]
+
+[component.pricing]
+source = "target/wasm32-wasip2/release/pricing.wasm"
+
+[component.pricing.build]
+command = "cargo build --locked --release --target wasm32-wasip2 -p pricing"
+watch = ["pricing/src/**/*.rs", "wit/*.wit", "pricing/Cargo.toml"]

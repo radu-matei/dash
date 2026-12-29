@@ -1,409 +1,256 @@
-import { useMemo, useState } from 'react'
-import { FlaskConical, Minus, Plus, Save, Trash2 } from 'lucide-react'
-import ResizablePanel from '../ResizablePanel'
+import { useEffect, useRef, useState } from 'react'
+import { ChevronRight, CodeXml, FlaskConical, Plus, Save, Trash2, X } from 'lucide-react'
+import CopyButton from '../CopyButton'
+import Dropdown from '../Dropdown'
 import HurlEditor from './HurlEditor'
 import {
-  type Assertion, type HttpMethod, type TestEntry,
-  ASSERTION_TYPES, HTTP_METHODS, STATUS_CODES,
-  emptyEntry, generateHurl,
+  type Assertion, type HttpMethod, type TestEntry, type TestRoute,
+  ASSERTION_TYPES, HTTP_METHODS, PREDICATES, STATUS_CODES,
+  emptyEntry, generateHurl, previewHurl, requestProblem, requiresValue, routeUrl, testPath,
 } from './types'
 
-// ─── Assertion builder row ──────────────────────────────────────────────────
-
-function AssertionRow({
-  assertion, onChange, onRemove,
-}: {
+function AssertionRow({ assertion, onChange, onRemove }: {
   assertion: Assertion
   onChange: (a: Assertion) => void
   onRemove: () => void
 }) {
-  const typeDef = ASSERTION_TYPES.find(t => t.value === assertion.type)
+  const { type, selector, predicate, value } = assertion
+  const select = type === 'header' || type === 'jsonpath'
+  const placeholder = type === 'duration' ? 'Milliseconds' : type === 'body' ? 'Text to find' : 'Expected value'
   return (
-    <div className="flex items-center gap-2">
-      <select
-        className="input text-xs py-1 w-28"
-        value={assertion.type}
-        onChange={e => onChange({ ...assertion, type: e.target.value, selector: '', predicate: '==', value: '' })}
-      >
-        {ASSERTION_TYPES.map(t => <option key={t.value} value={t.value}>{t.label}</option>)}
-      </select>
-
-      {(assertion.type === 'jsonpath' || assertion.type === 'header') && (
-        <input
-          className="input-mono text-xs py-1 flex-1"
-          placeholder={typeDef?.placeholder}
-          value={assertion.selector}
-          onChange={e => onChange({ ...assertion, selector: e.target.value })}
-        />
+    <div className="hb-assertion" data-select={select}>
+      <Dropdown aria-label="Assertion type" value={type} options={ASSERTION_TYPES}
+        onChange={type => onChange({ ...assertion, type })} />
+      {select && <>
+        <input aria-label={type === 'header' ? 'Header to check' : 'JSONPath selector'} value={selector}
+          placeholder={type === 'header' ? 'Content-Type' : '$.status'}
+          onChange={e => onChange({ ...assertion, selector: e.target.value })} />
+        <Dropdown aria-label="Comparison" value={predicate} options={PREDICATES}
+          onChange={predicate => onChange({ ...assertion, predicate })} />
+      </>}
+      {requiresValue(assertion) && (
+        <input aria-label={placeholder} placeholder={placeholder} inputMode={type === 'duration' ? 'numeric' : 'text'}
+          value={value} onChange={e => onChange({ ...assertion, value: e.target.value })} />
       )}
-
-      {assertion.type !== 'body' && assertion.type !== 'duration' && (
-        <select
-          className="input text-xs py-1 w-20"
-          value={assertion.predicate}
-          onChange={e => onChange({ ...assertion, predicate: e.target.value })}
-        >
-          <option value="==">==</option>
-          <option value="!=">!=</option>
-          <option value="contains">contains</option>
-          <option value="startsWith">startsWith</option>
-          <option value="exists">exists</option>
-          <option value="not exists">not exists</option>
-          <option value="matches">matches</option>
-          <option value=">">{'>'}</option>
-          <option value="<">{'<'}</option>
-          <option value=">=">{'≥'}</option>
-          <option value="<=">{'≤'}</option>
-        </select>
-      )}
-
-      {assertion.predicate !== 'exists' && assertion.predicate !== 'not exists' && (
-        <input
-          className="input-mono text-xs py-1 flex-1"
-          placeholder={assertion.type === 'duration' ? 'ms' : assertion.type === 'body' ? 'text to find' : 'expected value'}
-          value={assertion.value}
-          onChange={e => onChange({ ...assertion, value: e.target.value })}
-        />
-      )}
-
-      <button onClick={onRemove} className="text-gray-400 hover:text-red-500 p-1">
-        <Minus className="w-3.5 h-3.5" />
-      </button>
+      <button className="hb-remove" aria-label="Remove assertion" title="Remove assertion" onClick={onRemove}><X size={14} /></button>
     </div>
   )
 }
 
-// ─── Header row ─────────────────────────────────────────────────────────────
+const automatic = (h: TestEntry['headers'][number]) =>
+  h.key.toLowerCase() === 'traceparent' && h.value.trim() === '{{traceparent}}'
 
-function HeaderRow({
-  header, onChange, onRemove,
-}: {
-  header: { key: string; value: string }
-  onChange: (h: { key: string; value: string }) => void
-  onRemove: () => void
-}) {
-  return (
-    <div className="flex items-center gap-2">
-      <input
-        className="input-mono text-xs py-1 w-40"
-        placeholder="Header name"
-        value={header.key}
-        onChange={e => onChange({ ...header, key: e.target.value })}
-      />
-      <span className="text-gray-400 text-xs">:</span>
-      <input
-        className="input-mono text-xs py-1 flex-1"
-        placeholder="Value"
-        value={header.value}
-        onChange={e => onChange({ ...header, value: e.target.value })}
-      />
-      <button onClick={onRemove} className="text-gray-400 hover:text-red-500 p-1">
-        <Minus className="w-3.5 h-3.5" />
-      </button>
-    </div>
-  )
-}
-
-// ─── Request card ───────────────────────────────────────────────────────────
-
-function RequestCard({
-  entry, index, total, routes, onChange, onRemove,
-}: {
+function RequestCard({ entry, index, routes, onChange, onRemove }: {
   entry: TestEntry
   index: number
-  total: number
-  routes: { route: string; component: string }[]
+  routes: TestRoute[]
   onChange: (patch: Partial<TestEntry>) => void
-  onRemove: (() => void) | null
+  onRemove?: () => void
 }) {
-  const [showHeaders, setShowHeaders] = useState(entry.headers.length > 0)
-  const [showAsserts, setShowAsserts] = useState(entry.assertions.length > 0)
-  const needsBody = ['POST', 'PUT', 'PATCH'].includes(entry.method)
-  const [showBody, setShowBody] = useState(!!entry.body.trim())
+  const { headers, assertions } = entry
+  const tracked = headers.some(automatic)
+  const customTrace = headers.some(h => h.key.toLowerCase() === 'traceparent' && !automatic(h))
+  const hasBody = !!entry.body || ['POST', 'PATCH', 'PUT'].includes(entry.method)
+  const issue = requestProblem(entry)
+  const url = useRef<HTMLInputElement>(null)
+  const body = useRef<HTMLDetailsElement>(null)
+  const routeIndex = routes.findIndex(r => routeUrl(r.route) === entry.url)
+  useEffect(() => {
+    // Reveal a payload when needed. Clearing a draft should keep the
+    // textarea open and focused so the user can type its replacement.
+    if (hasBody && body.current) body.current.open = true
+  }, [hasBody])
 
   return (
-    <div className="card">
-      <div className="flex items-center justify-between px-4 py-2.5 border-b border-gray-100 bg-gray-50/50 rounded-t-xl">
-        <div className="flex items-center gap-2">
-          <span className="text-xs font-semibold text-gray-500">
-            {total > 1 ? `Request ${index + 1}` : 'Request'}
-          </span>
-          {index > 0 && (
-            <span className="text-[10px] text-gray-400 bg-gray-100 px-1.5 py-0.5 rounded">chained</span>
-          )}
-        </div>
-        {onRemove && (
-          <button
-            onClick={onRemove}
-            className="text-gray-400 hover:text-red-500 p-0.5 rounded hover:bg-red-50 transition-colors"
-            title="Remove request"
-          >
-            <Trash2 className="w-3.5 h-3.5" />
-          </button>
-        )}
-      </div>
-
-      <div className="p-4 space-y-3">
-        <div className="flex gap-2">
-          <select
-            className="input text-sm py-2 w-28 font-mono font-semibold"
-            value={entry.method}
-            onChange={e => onChange({ method: e.target.value as HttpMethod })}
-          >
-            {HTTP_METHODS.map(m => <option key={m}>{m}</option>)}
-          </select>
-          <input
-            className="input-mono text-sm py-2 flex-1"
-            placeholder="{{base_url}}/api/..."
-            value={entry.url}
-            onChange={e => onChange({ url: e.target.value })}
-            autoFocus={index === 0}
-          />
-        </div>
-
+    <section className="hb-request" aria-label={'Request ' + (index + 1)}>
+      <header>
+        <h3>Request {index + 1}</h3>
         {routes.length > 0 && (
-          <div className="flex flex-wrap gap-1.5">
-            <span className="text-xs text-gray-400 self-center">Routes:</span>
-            {routes.map(r => (
-              <button
-                key={r.route}
-                onClick={() => onChange({ url: `{{base_url}}${r.route.replace(/\/\.\.\.$/g, '/')}` })}
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-mono bg-gray-100 text-gray-600 hover:bg-gray-200 hover:text-gray-900 transition-colors"
-                title={`Component: ${r.component}`}
-              >
-                {r.route}
-                <span className="text-gray-400 font-sans text-[10px]">{r.component}</span>
-              </button>
-            ))}
-          </div>
+          <Dropdown aria-label="Use Spin route" value={routeIndex}
+            options={[
+              { value: -1, label: 'Use Spin route', disabled: true },
+              ...routes.map(({ route, component }, value) => ({ value, label: `${route} · ${component}` })),
+            ]}
+            onChange={value => {
+              const route = routes[Number(value)]
+              if (route) { onChange({ url: routeUrl(route.route) }); url.current?.focus() }
+            }} />
         )}
-
-        <div className="tab-group">
-          <button
-            onClick={() => {
-              setShowHeaders(v => !v)
-              if (!showHeaders && entry.headers.length === 0) onChange({ headers: [{ key: '', value: '' }] })
-            }}
-            className={`tab ${showHeaders ? 'tab-active' : ''}`}
-          >
-            Headers{entry.headers.length > 0 && ` (${entry.headers.length})`}
-          </button>
-          {needsBody && (
-            <button
-              onClick={() => setShowBody(v => !v)}
-              className={`tab ${showBody ? 'tab-active' : ''}`}
-            >
-              Body
-            </button>
-          )}
-          <button
-            onClick={() => {
-              setShowAsserts(v => !v)
-              if (!showAsserts && entry.assertions.length === 0)
-                onChange({ assertions: [{ type: 'jsonpath', selector: '', predicate: '==', value: '' }] })
-            }}
-            className={`tab ${showAsserts ? 'tab-active' : ''}`}
-          >
-            Assertions{entry.assertions.length > 0 && ` (${entry.assertions.length})`}
+        {onRemove && <button className="hb-remove" aria-label={'Remove request ' + (index + 1)} title="Remove request" onClick={onRemove}>
+          <Trash2 size={14} />
+        </button>}
+      </header>
+      <div className="hb-fields">
+        <div className="hb-endpoint">
+          <Dropdown aria-label="Method" value={entry.method} options={HTTP_METHODS}
+            onChange={method => onChange({ method: method as HttpMethod })} />
+          <input ref={url} placeholder="{{base_url}}/api/..." aria-label="Request URL"
+            value={entry.url} onChange={e => onChange({ url: e.target.value })} />
+        </div>
+        <label className="hb-trace" title="Send the run’s traceparent header to correlate traces and logs.">
+          <input type="checkbox" checked={tracked} disabled={customTrace && !tracked}
+            onChange={event => onChange({ headers: event.target.checked
+              ? [{ key: 'traceparent', value: '{{traceparent}}' }, ...headers]
+              : headers.filter(h => !automatic(h)) })} />
+          {customTrace ? 'Custom traceparent header' : 'Link to run trace'}
+        </label>
+        <div className="hb-line">
+          <h4>Headers</h4>
+          <button onClick={() => onChange({ headers: [...headers, { key: '', value: '' }] })}><Plus size={14} />Add header</button>
+        </div>
+        {headers.map((header, i) => {
+          if (automatic(header) && headers.findIndex(automatic) === i) return null
+          const change = (patch: Partial<typeof header>) =>
+            onChange({ headers: headers.map((h, j) => i === j ? { ...h, ...patch } : h) })
+          return (
+            <div className="hb-header" key={i}>
+              <input aria-label="Header name" placeholder="Header name" value={header.key} onChange={e => change({ key: e.target.value })} />
+              <input aria-label="Header value" placeholder="Value" value={header.value} onChange={e => change({ value: e.target.value })} />
+              <button className="hb-remove" title="Remove header" aria-label="Remove header"
+                onClick={() => onChange({ headers: headers.filter((_, j) => i !== j) })}><X size={14} /></button>
+            </div>
+          )
+        })}
+        <details ref={body}>
+          <summary><ChevronRight size={14} />Request body</summary>
+          <div className="hb-payload">
+            <Dropdown aria-label="Body format" value={entry.bodyFormat ?? 'json'}
+              options={[{ value: 'json', label: 'JSON' }, { value: 'text', label: 'Text' }]}
+              onChange={bodyFormat => onChange({ bodyFormat: bodyFormat as TestEntry['bodyFormat'] })} />
+            <textarea value={entry.body} aria-label="Request body" onChange={e => onChange({ body: e.target.value })}
+              placeholder={entry.bodyFormat === 'text' ? 'Plain text' : '{"id": "{{run_id}}"}'} />
+          </div>
+        </details>
+        <div className="hb-line hb-status">
+          <div className="hb-code">
+            <label>Expected status
+              <input inputMode="numeric" placeholder="Any" value={entry.expectedStatus}
+                onChange={e => onChange({ expectedStatus: e.target.value })} />
+            </label>
+            <Dropdown aria-label="Choose status code" value={entry.expectedStatus}
+              options={[{ value: '', label: 'Any status' }, ...STATUS_CODES]}
+              onChange={expectedStatus => onChange({ expectedStatus })} />
+          </div>
+          <button onClick={() => onChange({ assertions: [...assertions, { type: 'jsonpath', selector: '', predicate: '==', value: '' }] })}>
+            <Plus size={14} />Add assertion
           </button>
         </div>
-
-        {showHeaders && (
-          <div className="space-y-1.5 pl-1 border-l-2 border-spin-seagreen/30 ml-1">
-            {entry.headers.map((h, i) => (
-              <HeaderRow
-                key={i}
-                header={h}
-                onChange={val => onChange({ headers: entry.headers.map((old, j) => j === i ? val : old) })}
-                onRemove={() => onChange({ headers: entry.headers.filter((_, j) => j !== i) })}
-              />
-            ))}
-            <button
-              onClick={() => onChange({ headers: [...entry.headers, { key: '', value: '' }] })}
-              className="btn-ghost text-xs flex items-center gap-1 py-0.5"
-            >
-              <Plus className="w-3 h-3" /> Add header
-            </button>
-          </div>
-        )}
-
-        {needsBody && showBody && (
-          <div className="pl-1 border-l-2 border-spin-seagreen/30 ml-1">
-            <textarea
-              className="input-mono text-xs w-full h-24 resize-y"
-              placeholder={'{\n  "key": "value"\n}'}
-              value={entry.body}
-              onChange={e => onChange({ body: e.target.value })}
-            />
-          </div>
-        )}
-
-        <div className="flex items-center gap-2">
-          <span className="text-xs text-gray-500">Expect</span>
-          <select
-            className="input text-xs py-1 w-36"
-            value={STATUS_CODES.some(s => s.value === entry.expectedStatus) ? entry.expectedStatus : '_custom'}
-            onChange={e => {
-              if (e.target.value === '_custom') return
-              onChange({ expectedStatus: e.target.value })
-            }}
-          >
-            <option value="">No status check</option>
-            {STATUS_CODES.map(s => <option key={s.value} value={s.value}>{s.label}</option>)}
-            {entry.expectedStatus && !STATUS_CODES.some(s => s.value === entry.expectedStatus) && (
-              <option value="_custom">Custom: {entry.expectedStatus}</option>
-            )}
-          </select>
-          <input
-            className="input-mono text-xs py-1 w-16"
-            placeholder="code"
-            value={entry.expectedStatus}
-            onChange={e => onChange({ expectedStatus: e.target.value.replace(/\D/g, '').slice(0, 3) })}
-          />
-        </div>
-
-        {showAsserts && (
-          <div className="space-y-1.5 pl-1 border-l-2 border-spin-seagreen/30 ml-1">
-            {entry.assertions.map((a, i) => (
-              <AssertionRow
-                key={i}
-                assertion={a}
-                onChange={val => onChange({ assertions: entry.assertions.map((old, j) => j === i ? val : old) })}
-                onRemove={() => onChange({ assertions: entry.assertions.filter((_, j) => j !== i) })}
-              />
-            ))}
-            <button
-              onClick={() => onChange({
-                assertions: [...entry.assertions, { type: 'jsonpath', selector: '', predicate: '==', value: '' }],
-              })}
-              className="btn-ghost text-xs flex items-center gap-1 py-0.5"
-            >
-              <Plus className="w-3 h-3" /> Add assertion
-            </button>
-          </div>
-        )}
+        {assertions.map((a, i) => <AssertionRow key={i} assertion={a}
+          onChange={next => onChange({ assertions: assertions.map((old, j) => j === i ? next : old) })}
+          onRemove={() => onChange({ assertions: assertions.filter((_, j) => j !== i) })} />)}
+        {assertions.some(a => a.type === 'jsonpath' && requiresValue(a)) &&
+          <p>For JSONPath, quote numeric strings like <code>"42"</code> to distinguish them from numbers.</p>}
+        {issue && <p role="status" className="hb-issue">{issue}</p>}
       </div>
-    </div>
+    </section>
   )
 }
 
-// ─── New Test Builder ───────────────────────────────────────────────────────
-
-export default function NewTestBuilder({
-  routes,
-  defaultDir,
-  onSave,
-  onCancel,
-}: {
-  routes: { route: string; component: string }[]
+interface Props {
+  routes: TestRoute[]
   defaultDir: string
-  onSave: (path: string, content: string) => void
+  existingPaths?: string[]
+  initialRoute?: TestRoute
+  onSave: (path: string, content: string) => Promise<void>
   onCancel: () => void
-}) {
-  const [testName, setTestName] = useState('')
-  const [testDir, setTestDir] = useState(defaultDir)
-  const [entries, setEntries] = useState<TestEntry[]>([emptyEntry()])
+  onDirtyChange?: (dirty: boolean) => void
+}
 
-  const updateEntry = (idx: number, patch: Partial<TestEntry>) =>
-    setEntries(prev => prev.map((e, i) => i === idx ? { ...e, ...patch } : e))
+export default function NewTestBuilder({ routes, defaultDir, existingPaths, initialRoute, onSave, onCancel, onDirtyChange }: Props) {
+  const [name, setName] = useState('')
+  const [folder, setFolder] = useState(defaultDir)
+  const [first] = useState(() => emptyEntry(initialRoute?.route ?? routes[0]?.route))
+  const [entries, setEntries] = useState([first])
+  const [source, setSource] = useState<string | null>(null)
+  const [preview, setPreview] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState('')
+  const form = useRef<HTMLFieldSetElement>(null)
+  const raw = source !== null
+  const generated = previewHurl(entries)
+  const content = source ?? generated
+  const path = testPath(folder, name)
+  const duplicate = existingPaths?.some(p => p.replace(/\\/g, '/').toLowerCase() === path.toLowerCase())
+  const pathIssue = duplicate ? 'That test already exists.' : name.trim() && !path ? 'Choose a file name and a project-relative folder.' : ''
+  const formIssue = content === generated && entries.map(requestProblem).find(Boolean)
+  const invalid = !content.trim() || !!formIssue
+  const dirty = !!name || folder !== defaultDir || content !== generated || JSON.stringify(entries) !== JSON.stringify([first])
+  useEffect(() => { onDirtyChange?.(dirty) }, [dirty, onDirtyChange])
 
-  const removeEntry = (idx: number) => {
-    setEntries(prev => prev.filter((_, i) => i !== idx))
+  async function save() {
+    if (saving || !path || pathIssue || invalid) return
+    setSaving(true)
+    setError('')
+    try {
+      await onSave(path, source ?? generateHurl(entries))
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Could not save this test.')
+    } finally { setSaving(false) }
   }
 
-  const addEntry = () => setEntries(prev => [...prev, emptyEntry()])
+  function switchMode() {
+    if (raw && source !== generated && !confirm('Discard manual Hurl edits and return to the form?')) return
+    setSource(raw ? null : generated)
+    setPreview(false)
+    setError('')
+  }
 
-  const preview = useMemo(() => generateHurl(entries), [entries])
-
-  const canSave = testName.trim() && entries.every(e => e.url.trim())
-
-  const handleSave = () => {
-    const safeName = testName.trim().replace(/\s+/g, '-').toLowerCase()
-    const fileName = safeName.endsWith('.hurl') ? safeName : `${safeName}.hurl`
-    const path = testDir ? `${testDir}/${fileName}` : fileName
-    onSave(path, preview)
+  function addRequest() {
+    setEntries([...entries, emptyEntry(routes[0]?.route)])
+    requestAnimationFrame(() => form.current?.querySelectorAll<HTMLInputElement>('.hb-endpoint input').item(entries.length)?.focus())
   }
 
   return (
-    <div className="flex flex-col h-full overflow-hidden">
-      <div className="flex items-center justify-between px-5 py-3 border-b border-gray-200 bg-white shrink-0">
-        <div className="flex items-center gap-3 flex-1 min-w-0 mr-4">
-          <FlaskConical className="w-4 h-4 text-spin-seagreen shrink-0" />
-          <input
-            className="input text-sm h-8 w-48"
-            placeholder="test-name"
-            value={testName}
-            onChange={e => setTestName(e.target.value)}
-            autoFocus
-          />
-          <span className="text-gray-300 text-sm">/</span>
-          <input
-            className="input text-sm h-8 w-24 text-gray-500"
-            placeholder="tests"
-            value={testDir}
-            onChange={e => setTestDir(e.target.value)}
-          />
-          {testName && (
-            <span className="text-xs text-gray-400 font-mono truncate">
-              → {testDir ? `${testDir}/` : ''}{testName.trim().replace(/\s+/g, '-').toLowerCase()}{testName.endsWith('.hurl') ? '' : '.hurl'}
-            </span>
-          )}
-        </div>
-        <div className="flex items-center gap-2 shrink-0">
-          <button onClick={onCancel} className="btn-secondary text-xs h-8 px-3">Cancel</button>
-          <button onClick={handleSave} disabled={!canSave} className="btn-primary text-xs h-8 px-3">
-            <Save className="w-3.5 h-3.5" /> Save
-          </button>
+    <div className="hurl-builder" spellCheck={false} data-mode={raw ? 'source' : preview ? 'preview' : 'guided'} onKeyDownCapture={e => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault()
+        e.stopPropagation()
+        if (!e.repeat) void save()
+      }
+    }}>
+      <header className="hb-title">
+        <h2><FlaskConical size={17} /> New test</h2>
+        <button className="btn-secondary" disabled={saving} onClick={onCancel}>Cancel</button>
+        <button className="btn-primary" onClick={save} disabled={!path || !!pathIssue || invalid || saving} aria-keyshortcuts="Control+S Meta+S">
+          <Save size={14} />{saving ? 'Saving…' : 'Save test'}
+        </button>
+      </header>
+      <div className="hb-file">
+        <label>Folder<input placeholder="tests" disabled={saving} value={folder} onChange={e => setFolder(e.target.value)} /></label>
+        <label>File name<input autoFocus placeholder="checkout-flow" disabled={saving} value={name} onChange={e => setName(e.target.value)} /></label>
+        <div className="hb-actions">
+          {!raw && <button className="btn-secondary hb-toggle" onClick={() => setPreview(!preview)}>{preview ? 'Form' : 'Preview'}</button>}
+          <button disabled={saving} className="btn-secondary" onClick={switchMode}><CodeXml size={14} />{raw ? 'Back to form' : 'Edit Hurl'}</button>
         </div>
       </div>
-
-      <ResizablePanel
-        storageKey="hurl-builder-preview"
-        defaultWidth={288}
-        minWidth={200}
-        maxWidth={480}
-        side="right"
-        panel={
-          <>
-            <div className="flex items-center justify-between px-4 py-2.5 bg-gray-50 border-b border-gray-200 shrink-0">
-              <span className="text-xs font-semibold text-gray-600">Generated Hurl</span>
-              <span className="text-[10px] text-gray-400">live preview</span>
-            </div>
-            <div className="flex-1 overflow-auto">
-              {preview.trim() ? (
-                <HurlEditor value={preview} onChange={() => {}} readOnly />
-              ) : (
-                <div className="flex items-center justify-center h-full p-4">
-                  <p className="text-xs text-gray-400 text-center">
-                    Fill in a request to see the generated Hurl syntax
-                  </p>
-                </div>
-              )}
-            </div>
-          </>
-        }
-      >
-        <div className="flex-1 overflow-y-auto p-4 space-y-3">
-          {entries.map((entry, i) => (
-            <RequestCard
-              key={i}
-              entry={entry}
-              index={i}
-              total={entries.length}
-              routes={routes}
-              onChange={patch => updateEntry(i, patch)}
-              onRemove={entries.length > 1 ? () => removeEntry(i) : null}
-            />
-          ))}
-
-          <button
-            onClick={addEntry}
-            className="w-full py-2.5 border-2 border-dashed border-gray-200 rounded-xl text-xs text-gray-400 hover:border-spin-seagreen/40 hover:text-spin-midgreen hover:bg-spin-seagreen/5 transition-colors flex items-center justify-center gap-1.5"
-          >
-            <Plus className="w-3.5 h-3.5" /> Chain another request
-          </button>
-        </div>
-      </ResizablePanel>
+      {(error || pathIssue) && <p role="alert" className="hb-error">{error || pathIssue}</p>}
+      {raw && formIssue && <p role="status" className="hb-error">{formIssue}</p>}
+      <div className="hb-workspace">
+        {!raw && (
+          <fieldset ref={form} disabled={saving} className="hb-form">
+            {entries.map((entry, i) => <RequestCard key={i} entry={entry} index={i} routes={routes}
+              onChange={patch => setEntries(entries.map((old, j) => i === j ? { ...old, ...patch } : old))}
+              onRemove={entries.length > 1 ? () => {
+                if (confirm('Remove request ' + (i + 1) + ' from this test?')) setEntries(entries.filter((_, j) => i !== j))
+              } : undefined} />)}
+            <button className="hb-chain" onClick={addRequest}><Plus size={15} /> Chain another request</button>
+          </fieldset>
+        )}
+        <section className="hb-source">
+          <header><h3>{raw ? 'Hurl source' : 'Live preview'}</h3>
+            <CopyButton text={content} label="Copy Hurl" />
+          </header>
+          <HurlEditor key={raw ? 'source' : 'preview'} value={content} readOnly={!raw || saving} onChange={raw ? setSource : undefined} />
+          <footer>
+            <p><code>{'{{base_url}}'}</code> uses the app address. <code>{'{{run_id}}'}</code> gives each run a fresh ID.</p>
+            <p><code>{'traceparent: {{traceparent}}'}</code> links each request to the run trace.</p>
+          </footer>
+        </section>
+      </div>
+      <footer className="hb-footer">
+        <span>{path || 'Name your test to save a .hurl file'}</span>
+        {!raw && <span>{entries.length} {entries.length === 1 ? 'request' : 'requests'}</span>}
+      </footer>
     </div>
   )
 }

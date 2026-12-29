@@ -10,7 +10,7 @@ on:
 
 env:
   PROGRAM_NAME: dashboard
-  SPIN_VERSION: v3.2.0
+  SPIN_VERSION: v4.4.0
 
 jobs:
   build:
@@ -38,18 +38,19 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
 
       - name: Build UI
-        working-directory: ui
-        run: npm ci && npm run build
+        run: make ui
 
       - name: Build KV Explorer Wasm
-        working-directory: kv-explorer
         run: |
           rustup target add wasm32-wasip2
-          cargo build --target wasm32-wasip2 --release
-          cp target/wasm32-wasip2/release/kv_explorer.wasm ../internal/kvexplorer/wasm/kv_explorer.wasm
+          make wasm
+
+      - name: Test dashboard
+        if: matrix.config.goOs == 'linux' && matrix.config.goArch == 'amd64'
+        run: make test vet
 
       - name: Install Spin
         uses: rajatjindal/setup-actions/spin@main

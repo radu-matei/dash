@@ -2,7 +2,7 @@
  * Shared log store — single SSE connection + history, used by both
  * LogViewer and TraceViewer (related-logs panel).
  */
-import { createContext, useContext, useEffect, useState, type ReactNode } from 'react'
+import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from 'react'
 import { subscribeToLogs, type LogLine } from '../api/client'
 
 const MAX = 12_000
@@ -37,7 +37,7 @@ export function LogProvider({ children }: { children: ReactNode }) {
     }
   }, [])
 
-  const clear = () => setRawLines([])
+  const clear = useCallback(() => setRawLines([]), [])
 
   return (
     <LogContext.Provider value={{ rawLines, clear }}>

@@ -1,0 +1,12 @@
+[package]
+name = "quote-targets"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+anyhow = "1"
+spin-sdk = { version = "5.2", default-features = false, features = ["export-sdk-language"] }

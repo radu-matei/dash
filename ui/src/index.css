@@ -49,9 +49,8 @@
 
   /* ── Buttons ────────────────────────────────────── */
   .btn {
-    @apply inline-flex items-center justify-center gap-1.5 rounded-10 text-[13px] font-semibold
-           transition-all duration-150 focus:outline-none focus:ring-2 focus:ring-offset-1
-           focus:ring-spin-oxfordblue/15 disabled:opacity-50 disabled:cursor-not-allowed
+    @apply inline-flex items-center justify-center gap-1.5 rounded-lg text-[13px] font-semibold
+           transition-colors duration-150 focus-visible:outline-teal-700 disabled:opacity-50 disabled:cursor-not-allowed
            active:scale-[0.98];
   }
 
@@ -88,12 +87,12 @@
   }
 
   .btn-secondary {
-    @apply btn btn-md bg-white hover:bg-gray-50 text-gray-700 border border-gray-200
-           hover:border-gray-300 shadow-sm;
+    @apply btn btn-md bg-white hover:bg-slate-50 text-slate-700 border border-[#d5dfec]
+           hover:border-slate-400 shadow-sm;
   }
 
   .btn-ghost {
-    @apply btn btn-md bg-transparent hover:bg-gray-100 text-gray-500 hover:text-gray-700;
+    @apply btn btn-md bg-transparent hover:bg-slate-100 text-slate-600 hover:text-spin-oxfordblue;
   }
 
   .btn-danger {
@@ -102,24 +101,24 @@
 
   /* ── Tabs — Segment Control ─────────────────────── */
   .tab-group {
-    @apply inline-flex bg-gray-100 rounded-10 p-[3px] gap-0.5;
+    @apply inline-flex bg-[#edf2f9] rounded-10 p-[3px] gap-0.5;
   }
 
   .tab {
-    @apply px-3.5 py-1.5 rounded-lg text-xs font-medium text-gray-400
-           hover:text-gray-600 transition-all duration-150 cursor-pointer
+    @apply px-3.5 py-1.5 rounded-lg text-xs font-medium text-slate-600
+           hover:text-spin-oxfordblue transition-colors duration-150 cursor-pointer
            whitespace-nowrap inline-flex items-center gap-1.5;
   }
 
   .tab-active {
-    @apply bg-white text-spin-oxfordblue font-semibold shadow-sm;
+    @apply bg-white text-spin-oxfordblue font-semibold shadow-sm ring-1 ring-inset ring-slate-300;
   }
 
   /* ── Inputs ─────────────────────────────────────── */
   .input {
-    @apply bg-white border border-gray-200 rounded-10 px-3 py-1.5 text-sm text-gray-900
-           placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-spin-oxfordblue/10
-           focus:border-spin-oxfordblue transition-all duration-150 shadow-sm;
+    @apply bg-white border border-[#d5dfec] rounded-lg px-3 py-1.5 text-[13px] text-spin-oxfordblue
+           placeholder-slate-500 focus:outline-none focus:ring-[3px] focus:ring-teal-500/10
+           focus:border-teal-600 transition-colors duration-150 shadow-sm;
   }
 
   .input-mono {
@@ -223,4 +222,57 @@
     background-size: 400px 100%;
     @apply rounded animate-shimmer;
   }
+}
+
+@layer base {
+  :focus-visible { outline: 2px solid #08786d; outline-offset: 2px; }
+  .dash-sidebar :focus-visible { outline-color: #34e8bd; }
+  body { color: #0d203f; }
+}
+
+@layer components {
+  .page-header { @apply gap-3 min-h-16 h-auto py-3; }
+  .page-title { @apply text-xl text-spin-oxfordblue tracking-tight; }
+  .section-label { @apply mb-2 text-slate-400 text-[10px] tracking-[.13em]; }
+  .nav-item-active, .nav-item-inactive { @apply py-2.5; }
+  .nav-item-active { @apply bg-spin-seagreen/[0.12]; }
+  .workspace-actions .btn-icon { @apply p-2; }
+  @media (max-width: 960px) {
+    .page-header { @apply flex-wrap px-3 gap-2; }
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
+}
+
+@media (max-height: 810px) {
+  .dash-nav { padding-block: 10px }
+  .dash-nav > :not([hidden]) ~ :not([hidden]) { margin-top: 12px }
+  .dash-nav :is(.nav-item-active, .nav-item-inactive) { padding-block: 7px }
+}
+
+@media (max-height: 740px) {
+  .dash-brand { height: 50px }
+  .dash-nav .section-label { margin-bottom: 4px }
+  .dash-nav > :not([hidden]) ~ :not([hidden]) { margin-top: 8px }
+}
+@media (max-height: 690px) {
+  .dash-footer > div { display: none }
+  .dash-nav :is(.nav-item-active, .nav-item-inactive) { padding-block: 6px }
+}
+@media (max-height: 610px) {
+  .dash-nav .section-label { display: none }
+}
+@media (max-height: 520px) {
+  .dash-brand { display: none }
+  .dash-sidebar { padding-top: 8px }
+  .dash-nav { padding-block: 0 }
+}
+
+@media (max-width: 860px) {
+  .kv-split > div > :nth-child(2),
+  .kv-split[data-open=true] > div > :first-child,
+  .kv-split[data-open=false] > div > :last-child { display: none; }
+  .kv-split > div > :first-child { min-width: 100%; }
 }

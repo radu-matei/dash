@@ -1,274 +1,288 @@
-// Parses hurl --very-verbose output into structured entries.
-// Also provides secret redaction for variable values.
+import type { HurlRunResult } from '../../api/client'
+
+export interface Assertion {
+  description: string
+  passed: boolean
+  line?: number
+  source?: string
+  expected?: string
+  actual?: string
+  detail?: string
+}
+
+type Headers = [string, string][]
+type Variables = { key: string; value: string }[]
 
 export interface ParsedEntry {
   index: number
-  request: {
-    method: string
-    url: string
-    headers: [string, string][]
-  }
-  response: {
-    status: number
-    statusText: string
-    headers: [string, string][]
-    body: string
-  }
-  asserts: {
-    description: string
-    passed: boolean
-  }[]
+  failed: boolean
+  request: { method: string; url: string; headers: Headers; body: string }
+  response: { status: number; statusText: string; headers: Headers; body: string; bytes?: number }
+  asserts: Assertion[]
+  timings: { name: string; ms: number }[]
+  durationMs?: number
 }
 
 export interface ParsedHurlResult {
   entries: ParsedEntry[]
+  // Syntax errors and other diagnostics can precede the very first request.
+  errors: Assertion[]
 }
 
-// ─── Secret redaction ───────────────────────────────────────────────────────
-
-/**
- * Replaces all occurrences of variable values in the output with "***".
- * Call this BEFORE parsing or displaying output.
- */
-export function redactSecrets(
-  output: string,
-  variables: { key: string; value: string }[],
-): string {
-  let redacted = output
-  for (const v of variables) {
-    if (v.value && v.value.length > 0) {
-      // Escape regex special chars in the value
-      const escaped = v.value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-      redacted = redacted.replace(new RegExp(escaped, 'g'), '***')
-    }
+function redactor(variables: Variables) {
+  // Replace longer values first so overlapping secrets don't leave a suffix.
+  const values = [...new Set(variables.map(v => v.value).filter(Boolean))].sort((a, b) => b.length - a.length)
+  return (text: string) => {
+    for (const value of values) text = text.split(value).join('***')
+    return text
   }
-  return redacted
 }
 
-// ─── Parser ─────────────────────────────────────────────────────────────────
+export function redactSecrets(output: string, variables: Variables): string {
+  return redactor(variables)(output)
+}
 
-// Real hurl --very-verbose output format:
-//
-// * Executing entry 1
-// * Request:
-// * GET http://localhost:3000/models/
-// * Authorization: Bearer <token>
-// * Request can be run with the following curl command:
-// * curl ...
-// > GET /models/ HTTP/1.1
-// > Host: localhost:3000
-// > Authorization: Bearer <token>
-// >
-// * Response: (received N bytes in Xms)
-// < HTTP/1.1 200 OK
-// < content-type: application/json
-// <
-// * Response body:
-// * { ... json ...
-//   ... continuation ...
-// }
-// *
-// * Timings:
-// ...
+function duration(text: string): number | undefined {
+  const match = text.match(/^([\d.]+)\s*(µs|μs|us|ms|s)\b/)
+  if (!match) return undefined
+  const ms = Number(match[1]) * (match[2] === 's' ? 1000 : match[2] === 'ms' ? 1 : 0.001)
+  return Number.isFinite(ms) ? ms : undefined
+}
 
-type Section = 'init' | 'request-info' | 'request-headers' | 'response-headers' | 'response-body' | 'asserts' | 'timings'
+const milestones: Record<string, string> = {
+  namelookup: 'DNS lookup', connect: 'Connected', appconnect: 'TLS handshake',
+  pretransfer: 'Ready to transfer', starttransfer: 'First byte', total: 'Total',
+}
 
-export function parseHurlOutput(output: string): ParsedHurlResult | null {
-  const lines = output.split('\n')
+// Hurl's long diagnostics contain a source location, one assertion and
+// potentially multiline expected/actual fields. Don't mistake the file footer
+// or Hurl's second copy of the HTTP response for part of an assertion.
+function readDiagnostic(lines: string[], offset: number, title: string) {
+  const issue: Assertion = { description: title, passed: false }
+  let field: 'expected' | 'actual' | 'detail' = 'detail'
+  let end = offset
+  for (let i = offset + 1; i < lines.length; i++) {
+    const location = lines[i].match(/^\s*-->\s+.*:(\d+):\d+\s*$/)
+    const row = lines[i].match(/^\s*(\d*)\s*\|\s*(.*)$/)
+    if (location) {
+      issue.line = Number(location[1])
+    } else if (row) {
+      const [, number, text] = row
+      if (number) {
+        issue.line ??= Number(number)
+        if (issue.line === Number(number)) issue.source = text
+      } else if (text) {
+        const pair = text.match(/^(actual|expected):\s*(.*)$/i)
+        const status = text.match(/^\^+\s+actual value is <(\d{3})>/)
+        if (pair) {
+          field = pair[1].toLowerCase() === 'actual' ? 'actual' : 'expected'
+          issue[field] = pair[2]
+        } else if (status) {
+          issue.actual = status[1]
+          issue.expected = issue.source?.match(/^HTTP(?:\/[\d.]+)?\s+(\d{3})\b/)?.[1]
+        } else {
+          const value = text.replace(/^\^+\s*/, '')
+          issue[field] = issue[field] ? issue[field] + '\n' + value : value
+        }
+      }
+    } else break
+    end = i
+  }
+  return { issue, end }
+}
+
+type Section = 'idle' | 'request' | 'request-body' | 'response-body' | 'asserts' | 'timings' | 'replay'
+
+export function parseHurlOutput(output: string, variables: Variables = []): ParsedHurlResult | null {
+  const lines = output.split(/\r?\n/)
   const entries: ParsedEntry[] = []
+  const errors: Assertion[] = []
+  const mask = redactor(variables)
+  let current: ParsedEntry | undefined
+  let section: Section = 'idle'
+  let body: string[] = []
 
-  let current: ParsedEntry | null = null
-  let section: Section = 'init'
-  let bodyLines: string[] = []
-
-  function flushBody() {
-    if (current && bodyLines.length > 0) {
-      current.response.body = bodyLines.join('\n').trim()
-      bodyLines = []
+  function flush() {
+    if (current && body.length) {
+      const target = section === 'request-body' ? current.request : current.response
+      target.body = mask(body.join('\n').replace(/\n+$/, ''))
+      body = []
     }
-  }
-
-  function pushEntry() {
-    if (current) {
-      flushBody()
-      entries.push(current)
-    }
+    section = 'idle'
   }
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]
-
-    // New entry: "* Executing entry N"
-    if (/^\*\s+Executing entry\s+(\d+)/.test(line)) {
-      pushEntry()
-      current = {
-        index: entries.length + 1,
-        request: { method: '', url: '', headers: [] },
-        response: { status: 0, statusText: '', headers: [], body: '' },
-        asserts: [],
+    if (section === 'request-body' || section === 'response-body') {
+      // Some releases prefix every line, others only prefix the first.
+      if (/^\*\*|^\* (?:Timings:|Asserts?\b|Captures?:|Response:|Executing entry \d+)|^Hurl run stopped:/.test(line)) {
+        flush()
+      } else {
+        body.push(line === '*' ? '' : line.replace(/^\* /, ''))
+        continue
       }
-      section = 'init'
+    }
+
+    const executing = line.match(/^\*\s+Executing entry\s+(\d+)/)
+    if (executing) {
+      current = {
+        index: Number(executing[1]), failed: false,
+        request: { method: '', url: '', headers: [], body: '' },
+        response: { status: 0, statusText: '', headers: [], body: '' },
+        asserts: [], timings: [],
+      }
+      entries.push(current)
+      section = 'idle'
       continue
     }
 
+    // On failure Hurl 4 repeats the entire response without verbose markers
+    // before the long diagnostics. Ignore application text such as "error:".
+    if (/^HTTP\/[\d.]+\s+\d{3}\b/.test(line)) section = 'replay'
+    const error = line.match(/^(?:error:|Hurl run stopped:)\s*(.*)$/i)
+    if (section === 'replay') {
+      if (!error) continue
+      if (!/^\s*-->/.test(lines[i + 1]) && !line.startsWith('Hurl run stopped:')) continue
+    }
+    if (error) {
+      const { issue, end } = readDiagnostic(lines, i, error[1] || 'Hurl error')
+      i = end
+      if (current) {
+        current.failed = true
+        current.asserts.push(issue)
+      } else errors.push(issue)
+      section = 'idle'
+      continue
+    }
     if (!current) continue
 
-    // Request info section: "* Request:" followed by "* METHOD url" and "* Header: value"
-    if (/^\*\s+Request:/.test(line)) {
-      section = 'request-info'
+    if (line === '* Request:') { section = 'request'; continue }
+    if (line === '* Request body:') { section = 'request-body'; continue }
+    if (line === '* Response body:') { section = 'response-body'; continue }
+    if (line === '* Timings:') { section = 'timings'; continue }
+    if (/^\* Captures?:/.test(line)) { section = 'idle'; continue }
+    if (/^\* Asserts?\b/.test(line)) { section = 'asserts'; continue }
+    if (line.startsWith('* Response:')) {
+      const size = line.match(/received (\d+) bytes?/)
+      const time = line.match(/\bin ([\d.]+\s*\S+)/)
+      if (size) current.response.bytes = Number(size[1])
+      if (time) current.durationMs = duration(time[1])
+      section = 'idle'
       continue
     }
 
-    // In request-info, capture method+url from "* GET http://..."
-    if (section === 'request-info') {
-      const infoReq = line.match(/^\*\s+(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|CONNECT|TRACE)\s+(.+)/)
-      if (infoReq && !current.request.method) {
-        current.request.method = infoReq[1]
-        current.request.url = infoReq[2]
-        continue
-      }
-      // Skip curl command line and other info lines
-      if (line.startsWith('*')) continue
-    }
-
-    // Actual HTTP request line: "> GET /path HTTP/1.1"
-    const reqLine = line.match(/^>\s+(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|CONNECT|TRACE)\s+(\S+)/)
-    if (reqLine) {
-      // Update method if not set from info section, or keep the URL path version
-      if (!current.request.method) {
-        current.request.method = reqLine[1]
-      }
-      section = 'request-headers'
+    const req = line.match(/^([*>])\s+([A-Z][A-Z-]*)\s+(\S+)/)
+    if (req && (req[1] === '>' || section === 'request')) {
+      current.request.method = req[2]
+      if (!current.request.url || req[1] === '*') current.request.url = mask(req[3])
+      section = 'idle'
       continue
     }
 
-    // Request header: "> Header: value"
-    if (section === 'request-headers' && line.startsWith('> ')) {
-      const headerLine = line.slice(2)
-      const colonIdx = headerLine.indexOf(':')
-      if (colonIdx > 0) {
-        current.request.headers.push([
-          headerLine.slice(0, colonIdx).trim(),
-          headerLine.slice(colonIdx + 1).trim(),
-        ])
-      }
+    const status = line.match(/^<\s+HTTP\/[\d.]+\s+(\d{3})\s*(.*)/)
+    if (status) {
+      // The final response replaces informational statuses such as 100 Continue.
+      current.response.status = Number(status[1])
+      current.response.statusText = mask(status[2])
+      current.response.headers = []
+      continue
+    }
+    const header = line.match(/^([<>])\s+([^:\s]+):\s*(.*)$/)
+    if (header) {
+      const headers = header[1] === '>' ? current.request.headers : current.response.headers
+      const sensitive = /authorization|cookie|token|secret|password|api[-_]?key/i.test(header[2])
+      headers.push([mask(header[2]), sensitive ? '***' : mask(header[3])])
       continue
     }
 
-    // Empty request line ">" signals end of request headers
-    if (section === 'request-headers' && line === '>') {
-      continue
-    }
-
-    // Response info: "* Response: (received N bytes in Xms)"
-    if (/^\*\s+Response:/.test(line)) {
-      section = 'response-headers'
-      continue
-    }
-
-    // Response status: "< HTTP/1.1 200 OK"
-    const respLine = line.match(/^<\s+HTTP\/[\d.]+\s+(\d{3})\s*(.*)/)
-    if (respLine) {
-      current.response.status = parseInt(respLine[1])
-      current.response.statusText = respLine[2] || ''
-      section = 'response-headers'
-      continue
-    }
-
-    // Response header: "< Header: value"
-    if (section === 'response-headers' && line.startsWith('< ')) {
-      const headerLine = line.slice(2)
-      const colonIdx = headerLine.indexOf(':')
-      if (colonIdx > 0) {
-        current.response.headers.push([
-          headerLine.slice(0, colonIdx).trim(),
-          headerLine.slice(colonIdx + 1).trim(),
-        ])
-      }
-      continue
-    }
-
-    // Empty response line "<" signals end of response headers
-    if (section === 'response-headers' && line === '<') {
-      continue
-    }
-
-    // Response body marker: "* Response body:"
-    if (/^\*\s+Response body:/.test(line)) {
-      section = 'response-body'
-      continue
-    }
-
-    // Response body lines: first line prefixed with "* ", subsequent lines not prefixed
-    if (section === 'response-body') {
-      // End of body: lone "*" or "* Timings:" or "* Assert"
-      if (line === '*' || /^\*\s+(Timings|Assert)/.test(line)) {
-        flushBody()
-        if (/^\*\s+Timings/.test(line)) {
-          section = 'timings'
-        } else if (/^\*\s+Assert/.test(line)) {
-          section = 'asserts'
-        } else {
-          section = 'init'
-        }
-        continue
-      }
-      // First body line may have "* " prefix
-      const bodyLine = line.startsWith('* ') ? line.slice(2) : line
-      bodyLines.push(bodyLine)
-      continue
-    }
-
-    // Timings section — skip
     if (section === 'timings') {
-      if (line.startsWith('*')) continue
-      // Non-* line after timings means we've left the section
-      section = 'init'
-    }
-
-    // Asserts section
-    if (/^\*\s+Assert/.test(line)) {
-      flushBody()
-      section = 'asserts'
-      continue
-    }
-
-    if (section === 'asserts' && line.startsWith('*')) {
-      const assertContent = line.replace(/^\*\s*/, '').trim()
-      if (assertContent && assertContent !== 'Asserts') {
-        const failed = /failure|error/i.test(assertContent)
-        if (assertContent.startsWith('>')) {
-          current.asserts.push({
-            description: assertContent.slice(1).trim(),
-            passed: true,
-          })
-        } else if (failed) {
-          if (current.asserts.length > 0) {
-            current.asserts[current.asserts.length - 1].passed = false
-          } else {
-            current.asserts.push({
-              description: assertContent,
-              passed: false,
-            })
-          }
+      const sample = line.match(/^\*\s+([\w -]+):\s*(.*)$/)
+      if (sample) {
+        const key = sample[1].replace(/[_ -]/g, '').toLowerCase()
+        const ms = duration(sample[2])
+        if (Object.prototype.hasOwnProperty.call(milestones, key) && ms !== undefined) {
+          current.timings.push({ name: milestones[key], ms })
+          if (key === 'total') current.durationMs = ms
         }
       }
-      continue
     }
-
-    // Error/failure details
-    if (line.startsWith('error:') || line.startsWith(' --> ') || line.startsWith(' |')) {
-      if (current.asserts.length > 0) {
+    if (section === 'asserts') {
+      const check = line.match(/^\*\s*>\s*(.+)$/)
+      if (check) current.asserts.push({ description: check[1], passed: true })
+      else if (/^\*\s+<?\s*(?:failure|error|failed)\b/i.test(line)) {
+        current.failed = true
         const last = current.asserts[current.asserts.length - 1]
-        last.description += `\n${line.trim()}`
-        last.passed = false
+        if (last) last.passed = false
+        else current.asserts.push({ description: line.slice(2), passed: false })
       }
-      continue
     }
   }
+  flush()
 
-  pushEntry()
+  // Mask values after parsing so a variable containing "1" or "GET" cannot
+  // erase the entry markers, status codes, line numbers or timing samples.
+  for (const issue of [...errors, ...entries.flatMap(entry => entry.asserts)]) {
+    for (const key of ['description', 'source', 'actual', 'expected', 'detail'] as const) {
+      if (issue[key]) issue[key] = mask(issue[key])
+    }
+  }
+  return entries.length || errors.length ? { entries, errors } : null
+}
 
-  if (entries.length === 0) return null
-  return { entries }
+export function requestTime(ms: number): string {
+  if (ms > 0 && ms < 1) return Math.round(ms * 1000) + ' µs'
+  if (ms < 1000) return Number(ms.toFixed(2)) + ' ms'
+  return (ms / 1000).toFixed(2) + ' s'
+}
+
+export function failureKind(issue: Assertion): string {
+  const title = issue.description
+  if (/^Assert status code/i.test(title)) return 'Status mismatch'
+  if (/^HTTP connection/i.test(title)) return 'Connection failed'
+  if (/^Undefined variable/i.test(title)) return 'Undefined variable'
+  if (/^Parsing\b/i.test(title)) return 'Syntax error'
+  if (/timeout|timed out|deadline exceeded/i.test(title)) return 'Timed out'
+  if (/^Assert/i.test(title)) {
+    const source = issue.source ?? ''
+    if (/^jsonpath\b/i.test(source)) return 'JSONPath assertion failed'
+    if (/^header\b/i.test(source)) return 'Header assertion failed'
+    if (/^body\b/i.test(source)) return 'Body assertion failed'
+    if (/^duration\b/i.test(source)) return 'Duration assertion failed'
+    return 'Assertion failed'
+  }
+  return 'Hurl error'
+}
+
+// Never copy free text from the test, file path, URL, headers, diagnostics,
+// assertion values or bodies. Keep the report bounded even for long flows.
+export function runSummary(result: HurlRunResult, parsed: ParsedHurlResult | null): string {
+  const outcome = result.cancelled ? 'Cancelled' : result.success ? 'Passed' : 'Failed'
+  const lines = ['Spin HTTP test · ' + outcome + ' · ' + requestTime(result.durationMs)]
+  if (Number.isInteger(result.exitCode) && result.exitCode !== 0) lines[0] += ' · exit ' + result.exitCode
+  if (result.traceId && /^(?!0{32}$)[a-f\d]{32}$/i.test(result.traceId)) lines.push('Trace ' + result.traceId)
+  if (!parsed) return lines.join('\n')
+
+  function diagnostic(issue: Assertion) {
+    const label = issue.line && Number.isSafeInteger(issue.line) ? 'Line ' + issue.line + ' · ' : ''
+    const expected = issue.source?.match(/^HTTP(?:\/[\d.]+)?\s+([1-5]\d{2})\s*$/)?.[1]
+    lines.push('  ' + label + failureKind(issue) + (expected ? ' · expected HTTP ' + expected : ''))
+  }
+  parsed.errors.slice(0, 3).forEach(diagnostic)
+  const { entries } = parsed
+  const failures = entries.filter(entry => entry.failed)
+  const selected = new Set([...failures, ...entries.filter(entry => !entry.failed)].slice(0, 12))
+  for (const entry of entries) {
+    if (!selected.has(entry)) continue
+    const fields = ['Entry ' + entry.index]
+    const method = entry.request.method
+    if (/^(GET|HEAD|POST|PUT|DELETE|CONNECT|OPTIONS|TRACE|PATCH)$/.test(method)) fields.push(method)
+    const status = entry.response.status
+    if (Number.isInteger(status) && status >= 100 && status <= 599) fields.push('HTTP ' + status)
+    if (entry.durationMs !== undefined) fields.push(requestTime(entry.durationMs))
+    if (entry.failed) fields.push('failed')
+    lines.push(fields.join(' · '))
+    entry.asserts.filter(a => !a.passed).slice(0, 3).forEach(diagnostic)
+  }
+  if (entries.length > selected.size) lines.push('… ' + (entries.length - selected.size) + ' other entries')
+  return lines.join('\n')
 }

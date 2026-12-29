@@ -22,11 +22,13 @@ import (
 )
 
 var (
-	port           int
-	noOpen         bool
-	otelPort       int
-	otelForwardTo  string
-	allowEdits bool
+	bindAddr      string
+	loopback      bool
+	port          int
+	noOpen        bool
+	otelPort      int
+	otelForwardTo string
+	allowEdits    bool
 )
 
 var rootCmd = &cobra.Command{
@@ -48,10 +50,16 @@ func Execute() {
 }
 
 func init() {
+	rootCmd.Flags().StringVar(&bindAddr, "bind", "127.0.0.1", "address for the dashboard and OTLP listeners. Binding outside loopback exposes application data without authentication")
+	// The listeners used to bind to every interface unless this was passed.
+	// It is now the default; the flag is kept so that commands which pass it
+	// still run.
+	rootCmd.Flags().BoolVar(&loopback, "loopback", true, "bind the dashboard and OTLP listeners to 127.0.0.1 (the default)")
+	_ = rootCmd.Flags().MarkHidden("loopback")
 	rootCmd.Flags().IntVar(&port, "port", 3001, "port for the dashboard HTTP server")
 	rootCmd.Flags().IntVar(&otelPort, "otel-port", 4318, "port for the built-in OTLP receiver")
 	rootCmd.Flags().BoolVar(&noOpen, "no-open", false, "do not open the browser automatically")
-	rootCmd.Flags().StringVar(&otelForwardTo, "otel-forward-to", "", "forward all received OTLP data to this base URL (e.g. http://localhost:4317) for cross-app trace stitching in a shared backend")
+	rootCmd.Flags().StringVar(&otelForwardTo, "otel-forward-to", "", "forward original OTLP data to this collector URL before local SQLite redaction")
 	rootCmd.Flags().BoolVar(&allowEdits, "allow-edits", false, "allow the dashboard to modify spin.toml (add/remove components, variables, bindings)")
 }
 
@@ -92,13 +100,43 @@ func run(cmd *cobra.Command, args []string) error {
 	// collector so multiple dashboard instances can stitch cross-app traces.
 	otelReceiver := otel.NewReceiver(otelForwardTo)
 	metricsReceiver := otel.NewMetricsReceiver(500, otelForwardTo)
-	logsReceiver := otel.NewLogsReceiver(hub.PublishComponent, otelForwardTo)
+	logsReceiver := otel.NewLogsReceiver(hub.PublishOTel, otelForwardTo)
+
+	sqliteFiles, err := config.SQLiteFiles(cwd, args)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "warning: cannot locate SQLite databases: %v\n", err)
+	}
 
 	// Locate the spin binary.
 	spinBin := os.Getenv("SPIN_BIN_PATH")
 	if spinBin == "" {
 		spinBin = "spin"
 	}
+
+	cfg.Runtime = config.InspectRuntime(spinBin, args)
+
+	// Pre-bind both listeners before starting spin so that the OTel SDK inside
+	// spin never gets "connection refused" due to a startup race.  Using
+	// net.Listen + srv.Serve guarantees the ports are accepting connections
+	// before runner.Start() is called.
+	dashboardAddr, otelAddr := server.Addr(bindAddr, port), server.Addr(bindAddr, otelPort)
+	if ip := net.ParseIP(bindAddr); ip == nil || !ip.IsLoopback() {
+		fmt.Fprintf(os.Stderr, "Warning: the dashboard is bound to %s. It has no authentication, and serves the application's data to whoever can reach that address.\n", bindAddr)
+	}
+	otelLn, err := net.Listen("tcp", otelAddr)
+	if err != nil {
+		return fmt.Errorf("cannot bind OTLP port %d (is another dashboard instance running?): %w", otelPort, err)
+	}
+	defer otelLn.Close()
+	dashLn, err := net.Listen("tcp", dashboardAddr)
+	if err != nil {
+		return fmt.Errorf("cannot bind dashboard port %d: %w", port, err)
+	}
+	defer dashLn.Close()
+	// Port zero asks the OS to choose a free port.
+	// Advertise the actual bound ports to Spin and the browser.
+	port = dashLn.Addr().(*net.TCPAddr).Port
+	otelEndpoint := listenerURL(otelLn)
 
 	// Build the environment injection for OTel.
 	// Use http/protobuf (the OTLP default) — Spin does not support http/json.
@@ -110,13 +148,17 @@ func run(cmd *cobra.Command, args []string) error {
 	// strikes a reasonable balance: metrics feel live without flooding the
 	// in-memory ring buffer in internal/otel/metrics_receiver.go. Honour a
 	// caller-provided value if the user already set it in their shell.
-	otelEndpoint := fmt.Sprintf("http://localhost:%d", otelPort)
 	extraEnv := []string{
 		"OTEL_EXPORTER_OTLP_ENDPOINT=" + otelEndpoint,
 		"OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf",
 	}
 	if os.Getenv("OTEL_METRIC_EXPORT_INTERVAL") == "" {
 		extraEnv = append(extraEnv, "OTEL_METRIC_EXPORT_INTERVAL=5000")
+	}
+
+	// Keep the live trace stream responsive unless the caller chose a delay.
+	if os.Getenv("OTEL_BSP_SCHEDULE_DELAY") == "" {
+		extraEnv = append(extraEnv, "OTEL_BSP_SCHEDULE_DELAY=1000")
 	}
 
 	// Always use a temporary manifest so the KV explorer component can be
@@ -179,6 +221,7 @@ func run(cmd *cobra.Command, args []string) error {
 		OTel:           otelReceiver,
 		OTelMetrics:    metricsReceiver,
 		Cfg:            cfg,
+		SQLiteFiles:    sqliteFiles,
 		Dir:            cwd,
 		SpinBin:        spinBin,
 		EnvOverrides:   envOverrides,
@@ -188,20 +231,6 @@ func run(cmd *cobra.Command, args []string) error {
 	})
 	if err != nil {
 		return fmt.Errorf("setting up server: %w", err)
-	}
-
-	// Pre-bind both listeners before starting spin so that the OTel SDK inside
-	// spin never gets "connection refused" due to a startup race.  Using
-	// net.Listen + srv.Serve guarantees the ports are accepting connections
-	// before runner.Start() is called.
-	otelLn, err := net.Listen("tcp", fmt.Sprintf(":%d", otelPort))
-	if err != nil {
-		return fmt.Errorf("cannot bind OTLP port %d (is another dashboard instance running?): %w", otelPort, err)
-	}
-	dashLn, err := net.Listen("tcp", server.Addr(port))
-	if err != nil {
-		_ = otelLn.Close()
-		return fmt.Errorf("cannot bind dashboard port %d: %w", port, err)
 	}
 
 	// Start OTLP HTTP receiver on its own mux.
@@ -225,7 +254,7 @@ func run(cmd *cobra.Command, args []string) error {
 		}
 	}()
 
-	dashURL := fmt.Sprintf("http://localhost:%d", port)
+	dashURL := listenerURL(dashLn)
 	fmt.Printf("▶  Dashboard:  %s\n", dashURL)
 	fmt.Printf("▶  OTLP:       %s\n", otelEndpoint)
 	if otelForwardTo != "" {
@@ -264,6 +293,16 @@ func run(cmd *cobra.Command, args []string) error {
 	_ = otelSrv.Shutdown(ctx)
 
 	return nil
+}
+
+// A wildcard address accepts loopback connections. A specific address may
+// only be reachable through the interface the user selected.
+func listenerURL(listener net.Listener) string {
+	addr := listener.Addr().(*net.TCPAddr)
+	if addr.IP.IsUnspecified() {
+		return "http://" + server.Addr("localhost", addr.Port)
+	}
+	return "http://" + addr.String()
 }
 
 // collectSpinVarEnv reads all SPIN_VARIABLE_<NAME>=value environment variables

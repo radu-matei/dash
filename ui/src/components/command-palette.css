@@ -1,0 +1,58 @@
+.command-palette {
+  position:fixed; margin:clamp(12px,10dvh,100px) auto auto; width:min(660px,96vw);
+  max-width:calc(100vw - 20px); max-height:none; padding:0; border:0; border-radius:17px;
+  color:var(--ink); background:white; box-shadow:0 24px 80px #06183245, 0 3px 14px #06183215;
+}
+.command-palette::backdrop { background:#091b37a1; backdrop-filter:blur(4px) }
+.command-box { display:flex; flex-direction:column; max-height:80dvh }
+.command-input, .command-scopes, .command-caption, .command-box [role=option], .command-box footer,
+.command-box footer :is(span,div,button), .command-box kbd { display:flex; align-items:center }
+.command-input { gap:10px; padding:15px 20px 10px; color:var(--teal) }
+.command-input input { min-width:0; flex:1; height:32px; outline:none; color:var(--ink); font-size:17px; font-weight:500; letter-spacing:-.02em }
+.command-input input::placeholder { color:#627490; font-weight:400 }
+.command-input button { color:var(--muted); border-radius:6px; padding:5px }
+.command-input button:hover, .command-scopes button:hover { color:var(--ink); background:#eef3f8 }
+.command-box kbd { color:var(--muted); border-radius:5px; background:white; border:1px solid var(--line); padding:2px 5px; font-size:11px; height:21px }
+.command-scopes { gap:3px; flex:none; padding:3px 15px 12px; border-bottom:1px solid var(--line); overflow-x:auto }
+.command-scopes button { padding:5px 10px; border-radius:7px; color:var(--muted); font-size:13px; font-weight:550 }
+.command-scopes button[aria-pressed=true] { background:#dcf7ef; color:#066657 }
+.command-caption { justify-content:space-between; color:var(--muted); font-weight:600; font-size:12px; padding:10px 20px 6px }
+.command-box [role=listbox] { padding:0 9px 9px; overflow:auto; overscroll-behavior:contain }
+.command-box [role=option] { cursor:pointer; padding:8px 12px; gap:11px; border-radius:10px; color:var(--teal) }
+.command-box [role=option][aria-selected=false] { padding-right:38px }
+.command-box [aria-selected=true] { background:#e9f8f5; box-shadow:inset 0 0 0 1px #bde8df }
+.command-icon { display:grid; place-items:center; width:34px; height:34px; flex:none; border-radius:10px; color:#2461a7; background:#e7f0ff }
+.command-box [data-kind=page] .command-icon { color:var(--muted); background:#eef2f8 }
+.command-box :is([data-kind=variable],[data-kind=action]) .command-icon { color:#7043ad; background:#efe8fd }
+.command-box :is([data-kind=service],[aria-selected=true]) .command-icon { color:var(--teal); background:#cdf3e9 }
+.command-label { flex:1; min-width:0 }
+.command-label strong, .command-label small { display:block; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+.command-label strong { color:var(--ink); font-weight:600; font-size:14px }
+.command-kind, .command-label small, .command-box footer, .command-box footer small { color:var(--muted); font-size:12px }
+.command-label mark { color:#00564a; background:#aef4e2; border-radius:3px }
+.command-box footer { padding:9px 19px; min-height:47px; justify-content:space-between; background:var(--surface); border-top:1px solid var(--line) }
+.command-box footer :is(span,div,button) { gap:5px }
+.command-box footer kbd:last-child { margin-left:8px }
+.command-box footer button { padding:6px; border-radius:6px; color:var(--teal); font-weight:600 }
+.command-box footer button:hover { background:#ddf6f1 }
+.command-empty { display:grid; place-items:center; padding:28px 16px 46px; gap:6px; color:var(--muted); font-size:13px }
+.command-empty strong { font-weight:600; color:var(--ink); font-size:16px }
+.command-empty button { color:var(--teal); font-weight:600 }
+@media(max-width:640px), (max-height:560px) {
+  .command-palette { margin-top:10px; border-radius:13px }
+  .command-box { max-height:calc(100dvh - 20px) }
+  .command-input { padding:8px 10px; gap:5px }
+  .command-input input { font-size:16px }
+  .command-scopes { padding:4px 8px 8px; flex-wrap:wrap }
+  .command-scopes button { font-size:12px; padding:6px 9px }
+  .command-box [role=option] { gap:8px; padding-inline:8px }
+  .command-box [role=option][aria-selected=false] { padding-right:8px }
+  .command-box [role=option] > svg, .command-box footer span { display:none }
+  .command-box footer { justify-content:center; padding:7px; min-height:40px }
+  .command-empty { padding-block:8px 18px }
+}
+@media(max-height:400px) {
+  .command-scopes { flex-wrap:nowrap }
+  .command-caption { display:none }
+  .command-box [role=listbox] { padding-top:5px }
+}

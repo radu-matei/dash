@@ -1,0 +1,17 @@
+.wit-source {
+  position:relative; counter-reset:wit-line; tab-size:2;
+  background:linear-gradient(to right,#f7f9fc 3.5em,var(--line) 3.5em calc(3.5em + 1px),white calc(3.5em + 1px));
+  border:1px solid var(--line); border-radius:12px;
+  padding:12px 12px 12px 4.5em; color:#183352; font-size:12px; line-height:1.75;
+  overflow-wrap:anywhere; white-space:pre-wrap;
+}
+.wit-line::before {
+  counter-increment:wit-line; content:counter(wit-line);
+  position:absolute; left:0; width:3.1em; text-align:right;
+  font-variant-numeric:tabular-nums; color:#64748b; user-select:none;
+}
+.wit-keyword { color:#7541a9; font-weight:600 }
+.wit-type { color:#006d61; font-weight:550 }
+.wit-comment { color:#5c7089; font-style:italic }
+.wit-attribute, .wit-number { color:#93510a }
+.wit-string { color:#a03c64 }

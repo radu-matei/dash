@@ -1,111 +1,73 @@
-import { useEffect, useRef, useCallback } from 'react'
-import { EditorView, keymap } from '@codemirror/view'
-import { EditorState } from '@codemirror/state'
+import { useEffect, useRef } from 'react'
+import { EditorView } from '@codemirror/view'
+import { Compartment, EditorState } from '@codemirror/state'
 import { basicSetup } from 'codemirror'
 import { json } from '@codemirror/lang-json'
 
 interface Props {
   value: string
-  onChange?: (value: string) => void
-  readOnly?: boolean
-  minHeight?: string
-  language?: 'json' | 'text'
-  onValidationChange?: (valid: boolean) => void
+  onChange: (value: string) => void
+  language: 'json' | 'text'
+  readOnly: boolean
 }
 
-export default function KVCodeEditor({
-  value,
-  onChange,
-  readOnly = false,
-  minHeight = '200px',
-  language = 'text',
-  onValidationChange,
-}: Props) {
+export default function KVCodeEditor({ value, onChange, language, readOnly }: Props) {
   const containerRef = useRef<HTMLDivElement>(null)
-  const viewRef = useRef<EditorView | null>(null)
+  const editor = useRef<EditorView | null>(null)
+  const settings = useRef(new Compartment())
+  const initial = useRef(value)
   const onChangeRef = useRef(onChange)
-  const onValidRef = useRef(onValidationChange)
-  // Track whether the last change originated from the editor (user typing)
-  const internalChange = useRef(false)
   onChangeRef.current = onChange
-  onValidRef.current = onValidationChange
-
-  const validate = useCallback((doc: string) => {
-    if (language !== 'json' || !onValidRef.current) return
-    try {
-      JSON.parse(doc)
-      onValidRef.current(true)
-    } catch {
-      onValidRef.current(false)
-    }
-  }, [language])
 
   useEffect(() => {
-    if (!containerRef.current) return
+    // Preserve CRLF files. With mixed endings, split on LF and keep the CR
+    // characters in the document so saving an unrelated edit is lossless.
+    const separator = initial.current.includes('\r\n') && !/(^|[^\r])\n/.test(initial.current) ? '\r\n' : '\n'
+    const view = new EditorView({
+      parent: containerRef.current!,
+      doc: initial.current,
+      extensions: [
+        basicSetup,
+        settings.current.of([]),
+        EditorState.lineSeparator.of(separator),
+        EditorView.lineWrapping,
+        EditorView.contentAttributes.of({ 'aria-label': 'Value editor', spellcheck: 'false' }),
+        EditorView.theme({
+          '&': { height: '100%', fontSize: '12px', color: '#0d203f' },
+          '.cm-scroller': { fontFamily: "'JetBrains Mono Variable', monospace", lineHeight: '1.8', overflow: 'auto' },
+          '.cm-content': { padding: '10px 0' },
+          '.cm-line': { padding: '0 10px' },
+          '.cm-gutters': { backgroundColor: '#f8fafc', color: '#64748b', borderRight: '1px solid #dce3ee' },
+          '.cm-activeLine, .cm-activeLineGutter': { backgroundColor: '#f0f8f6' },
+          '&.cm-focused': { outline: 'none' },
+        }),
+        EditorView.updateListener.of(update => {
+          if (update.docChanged) onChangeRef.current(update.state.sliceDoc())
+        }),
+      ],
+    })
+    editor.current = view
+    return () => { view.destroy(); editor.current = null }
+  }, [])
 
-    const extensions = [
-      basicSetup,
-      EditorView.lineWrapping,
-      EditorView.theme({
-        '&': { minHeight, height: '100%', fontSize: '13px' },
-        '.cm-scroller': { fontFamily: "'JetBrains Mono', monospace", overflow: 'auto' },
-        '.cm-content': { padding: '12px 0' },
-        '.cm-gutters': { backgroundColor: '#f9fafb', borderRight: '1px solid #e5e7eb' },
-        '&.cm-focused': { outline: 'none' },
-      }),
-      EditorView.updateListener.of(update => {
-        if (update.docChanged) {
-          internalChange.current = true
-          const doc = update.state.doc.toString()
-          onChangeRef.current?.(doc)
-          validate(doc)
-        }
-      }),
-    ]
-
-    if (language === 'json') extensions.push(json())
-    if (readOnly) {
-      extensions.push(EditorState.readOnly.of(true))
-      extensions.push(EditorView.editable.of(false))
-    }
-
-    // Ctrl/Cmd+S prevention (let parent handle save)
-    extensions.push(keymap.of([{
-      key: 'Mod-s',
-      run: () => true, // consume the event
-    }]))
-
-    const state = EditorState.create({ doc: value, extensions })
-    const view = new EditorView({ state, parent: containerRef.current })
-    viewRef.current = view
-
-    // Initial validation
-    validate(value)
-
-    return () => { view.destroy() }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [language, readOnly, minHeight])
-
-  // Sync external value changes (e.g., switching keys) — skip if change came from editor
+  // Keep the selection and undo history when toggling syntax or saving.
   useEffect(() => {
-    if (internalChange.current) {
-      internalChange.current = false
-      return
-    }
-    const view = viewRef.current
-    if (!view) return
-    const current = view.state.doc.toString()
-    if (current !== value) {
-      view.dispatch({
-        changes: { from: 0, to: current.length, insert: value },
-      })
+    editor.current?.dispatch({
+      effects: settings.current.reconfigure([
+        language === 'json' ? json() : [],
+        EditorState.readOnly.of(readOnly),
+        EditorView.editable.of(!readOnly),
+      ]),
+    })
+  }, [language, readOnly])
+
+  useEffect(() => {
+    const view = editor.current
+    if (view && view.state.sliceDoc() !== value) {
+      view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: value } })
     }
   }, [value])
 
-  return (
-    <div
-      ref={containerRef}
-      className="overflow-hidden border border-gray-200 rounded-10 bg-white h-full"
-    />
-  )
+  return <div ref={containerRef}
+    className="flex-1 min-h-0 overflow-hidden rounded-lg border border-[#dce3ee] focus-within:border-[#087465]" />
 }

@@ -2,17 +2,57 @@ import type { Span, AppInfo } from '../../api/client'
 import { componentHex } from '../../componentColors'
 import type { TraceGroup, SpanNode } from './types'
 
+export const EXEC_WASM_PREFIX = 'execute_wasm_component '
+
+// Traffic and Traces count the same component executions. Supporting spans
+// (HTTP clients, storage) don't add calls to either view.
+export function appHandler(span: Span, components: { has(id: string): boolean }) {
+  if (!span.name?.startsWith(EXEC_WASM_PREFIX)) return
+  const component = spanComponent(span)
+  if (components.has(component)) return component
+}
+
+export function traceCallCounts(spans: Span[], app: AppInfo | null) {
+  const ids = new Set(app?.components.map(c => c.id))
+  const totals = new Map<string, number>()
+  for (const span of spans) {
+    if (appHandler(span, ids)) totals.set(span.traceId, (totals.get(span.traceId) ?? 0) + 1)
+  }
+  return totals
+}
+
+// Older Dash receivers discarded OTLP kind. Spin's instrumentation namespace
+// still distinguishes incoming requests from detached HTTP client spans.
+export function isHttpServerSpan(span: Span) {
+  if (span.kind === 'client') return false
+  const attrs = span.attrs ?? {}
+  return attrs['code.namespace'] === 'spin_trigger_http::server' ||
+    (span.kind === 'server' && !!(attrs['http.request.method'] || attrs['http.method'] || attrs['http.route']))
+}
+
+export function isHttpClientSpan(span: Span) {
+  if (isHttpServerSpan(span)) return false
+  const attrs = span.attrs ?? {}
+  if (span.name === 'spin_outbound_http.send_request' || attrs['code.namespace']?.startsWith('spin_factor_outbound_http')) return true
+  if (span.kind === 'client' && (attrs['url.full'] || attrs['http.url'])) return true
+  if (!attrs['http.request.method'] && !attrs['http.method']) return false
+  return span.kind === 'client' || (!attrs['http.route'] && !!(attrs['url.full'] || attrs['http.url']))
+}
+
+// Only an incoming HTTP request can supply the response time. A test run
+// wrapping several requests has its own root.
+export function hasHttpRoot(trace: TraceGroup) {
+  return trace.responseMs !== undefined
+}
+
 // ─── Color palette ────────────────────────────────────────────────────────────
 
-export function buildColorMap(spans: Span[]): Map<string, string> {
-  const EXEC_PREFIX = 'execute_wasm_component '
-  const set = new Set<string>()
+export function buildColorMap(spans: Span[], colors: Map<string, string>): Map<string, string> {
+  const m = new Map(colors)
   for (const s of spans) {
-    if (s.component) set.add(s.component)
-    if (s.name?.startsWith(EXEC_PREFIX)) set.add(s.name.slice(EXEC_PREFIX.length).trim())
+    const component = spanComponent(s)
+    if (component && !m.has(component)) m.set(component, componentHex(component))
   }
-  const m = new Map<string, string>()
-  for (const c of set) m.set(c, componentHex(c))
   return m
 }
 
@@ -22,10 +62,32 @@ export function buildColorMap(spans: Span[]): Map<string, string> {
 export function buildRouteMap(app: AppInfo | null): Map<string, string> {
   const m = new Map<string, string>()
   if (!app) return m
-  for (const t of app.triggers) {
-    if (t.route && t.component) m.set(t.route, t.component)
+  for (const t of app.triggers ?? []) {
+    if (!t.private && t.route && t.component) m.set(t.route, t.component)
   }
   return m
+}
+
+// Inspecting KV data sends real requests to a dashboard-injected component.
+// Exclude just that traffic from default app timings. Preserve correlated
+// requests (e.g. Hurl) with a different root and explicit trace links.
+export function isExplorerTrace(trace: TraceGroup): boolean {
+  return trace.component === 'dash-kv-explorer' && !!trace.httpPath?.startsWith('/internal/kv-explorer/')
+}
+
+// Subtract timestamps before converting the nanosecond remainder to
+// milliseconds. Absolute epoch milliseconds lose precision on fast handlers.
+function subMillisecond(iso: string) {
+  return Number((iso.match(/\.\d{3}(\d+)/)?.[1] ?? '').padEnd(6, '0'))
+}
+
+export function startDeltaMs(time: string, origin: string) {
+  return Date.parse(time) - Date.parse(origin) + (subMillisecond(time) - subMillisecond(origin)) / 1e6
+}
+
+function elapsedMs(spans: Span[], origin: string) {
+  return spans.reduce((latest, s) =>
+    Math.max(latest, startDeltaMs(s.startTime, origin) + s.durationMs), 0)
 }
 
 export function groupTraces(spans: Span[], routeMap: Map<string, string>): TraceGroup[] {
@@ -34,62 +96,95 @@ export function groupTraces(spans: Span[], routeMap: Map<string, string>): Trace
     const arr = map.get(s.traceId) ?? []; arr.push(s); map.set(s.traceId, arr)
   }
   return Array.from(map.entries()).map(([traceId, ss]) => {
-    const sorted = [...ss].sort((a, b) => new Date(a.startTime).getTime() - new Date(b.startTime).getTime())
-    const root = sorted.find(s => !s.parentId) ?? sorted[0]
+    const sorted = [...ss].sort((a, b) => startDeltaMs(a.startTime, b.startTime))
+    // A trace with no parentless span never received its root (the parent
+    // context was dropped upstream). Still render it as a single row, titled
+    // from its earliest span, and mark it as incomplete.
+    const roots = sorted.filter(s => !s.parentId)
+    const rootSpan = roots[0]
+    // A traceparent supplied by an outside caller leaves a missing parent
+    // but still gives us Spin's server duration. Never pick one request out
+    // of a batch of independent server spans sharing a trace ID.
+    const servers = rootSpan ? [] : sorted.filter(isHttpServerSpan)
+    const entry = servers.length === 1 && !sorted.some(s => s.spanId === servers[0].parentId) ? servers[0] : undefined
+    const root = rootSpan ?? entry ?? sorted[0]
+    const clientRoot = !!rootSpan && (rootSpan.kind === 'client' || isHttpClientSpan(rootSpan))
     const startMs = new Date(sorted[0].startTime).getTime()
-    const endMs = Math.max(...sorted.map(s => new Date(s.startTime).getTime() + s.durationMs))
-    const durationMs = Math.max(endMs - startMs, root?.durationMs ?? 0)
+    const durationMs = elapsedMs(sorted, sorted[0].startTime)
     const rootAttrs = root?.attrs ?? {}
-    // Spin doesn't set component_id on trace spans (only on metrics).
-    // Priority: http.route→manifest lookup, then "execute_wasm_component {id}" span name,
-    // then any non-generic component value, then resource service.name.
+    // Match the root to its manifest route before looking at nested handlers.
+    // The resource-level service name ("spin") alone doesn't identify a component.
     const httpRoute = rootAttrs['http.route']
-    const execSpan = sorted.find(s => s.name?.startsWith('execute_wasm_component '))
-    const execComponent = execSpan ? execSpan.name.slice('execute_wasm_component '.length).trim() : null
+    const execSpan = sorted.find(s => s.name?.startsWith(EXEC_WASM_PREFIX))
     const component =
-      (httpRoute && routeMap.get(httpRoute)) ??
-      execComponent ??
-      sorted.find(s => s.component && s.component !== 'spin')?.component ??
-      root?.component ?? ''
-    const EXEC_PREFIX = 'execute_wasm_component '
+      (!clientRoot && routeMap.get(httpRoute)) || rootAttrs.component_id ||
+      (execSpan && spanComponent(execSpan)) ||
+      sorted.find(s => s.component && s.component !== 'spin')?.component || ''
     const components = new Set<string>()
-    for (const s of sorted) {
-      if (s.component && s.component !== 'spin') components.add(s.component)
-      if (s.name?.startsWith(EXEC_PREFIX)) components.add(s.name.slice(EXEC_PREFIX.length).trim())
-    }
     if (component) components.add(component)
+    for (const s of sorted) {
+      const id = spanComponent(s)
+      if (id && (id !== 'spin' || s.name.startsWith(EXEC_WASM_PREFIX) || s.attrs?.component_id)) components.add(id)
+    }
+    const httpMethod = rootAttrs['http.method'] ?? rootAttrs['http.request.method']
 
     return {
       traceId, rootName: root?.name ?? traceId.slice(0, 8),
       component,
       components,
       startMs, endMs: startMs + durationMs, durationMs,
+      responseMs: httpMethod && !clientRoot && roots.length <= 1 && !root.name.startsWith(EXEC_WASM_PREFIX)
+        ? (rootSpan ?? entry)?.durationMs : undefined,
+      clientRoot,
       spanCount: ss.length,
-      hasErrors: ss.some(s => s.status === 'ERROR'),
+      hasErrors: ss.some(spanFailed),
+      incomplete: !rootSpan,
+      timeEstimated: !!sorted[0].timeEstimated,
       spans: sorted,
-      httpMethod: rootAttrs['http.method'] ?? rootAttrs['http.request.method'],
+      httpMethod,
       httpStatus: rootAttrs['http.response.status_code'] ?? rootAttrs['http.status_code'],
-      httpPath: httpPathFromAttrs(rootAttrs),
+      httpPath: clientRoot ? handlerRequest(root).path : httpPathFromAttrs(rootAttrs),
     }
-  }).sort((a, b) => b.startMs - a.startMs)
+  }).sort((a, b) => b.startMs - a.startMs || startDeltaMs(b.spans[0].startTime, a.spans[0].startTime))
 }
 
 // ─── Span tree ────────────────────────────────────────────────────────────────
+
+// Spin often records only the component name on an execution span. For a
+// private service chain the parent HTTP client span holds the request URL.
+// A direct parent handler represents a different call and must be ignored.
+export function handlerRequest(span: Span, parent?: Span) {
+  const own = span.attrs ?? {}
+  const http = parent?.name.startsWith(EXEC_WASM_PREFIX) ? {} : parent?.attrs ?? {}
+  const method = own['http.request.method'] ?? own['http.method'] ?? http['http.request.method'] ?? http['http.method']
+  function path(attrs: Record<string, string>) {
+    const direct = attrs['url.path'] ?? attrs['http.target']
+    if (direct?.startsWith('/')) return direct.split(/[?#]/)[0]
+    const full = direct || attrs['url.full'] || attrs['http.url']
+    if (full) {
+      try { return new URL(full).pathname } catch { /* No trustworthy path. */ }
+    }
+    return attrs['http.route']?.split(/[?#]/)[0]
+  }
+  return { method, path: path(own) ?? path(http) }
+}
 
 export function buildTree(spans: Span[]): SpanNode[] {
   const map = new Map<string, SpanNode>()
   for (const s of spans) map.set(s.spanId, { span: s, children: [], depth: 0 })
   const roots: SpanNode[] = []
   for (const node of map.values()) {
-    if (node.span.parentId && map.has(node.span.parentId)) map.get(node.span.parentId)!.children.push(node)
+    const parent = node.span.parentId ? map.get(node.span.parentId) : undefined
+    if (node.span.name.startsWith(EXEC_WASM_PREFIX)) node.request = handlerRequest(node.span, parent?.span)
+    if (parent) parent.children.push(node)
     else roots.push(node)
   }
   const setDepth = (n: SpanNode, d: number) => {
     n.depth = d
-    n.children.sort((a, b) => new Date(a.span.startTime).getTime() - new Date(b.span.startTime).getTime())
+    n.children.sort((a, b) => startDeltaMs(a.span.startTime, b.span.startTime))
     n.children.forEach(c => setDepth(c, d + 1))
   }
-  roots.sort((a, b) => new Date(a.span.startTime).getTime() - new Date(b.span.startTime).getTime())
+  roots.sort((a, b) => startDeltaMs(a.span.startTime, b.span.startTime))
   roots.forEach(r => setDepth(r, 0))
   return roots
 }
@@ -104,11 +199,99 @@ export function flattenTree(nodes: SpanNode[], collapsed?: Set<string>): SpanNod
   return out
 }
 
-export const EXEC_WASM_PREFIX = 'execute_wasm_component '
+// A child's execution can outlast its caller. Use the actual parent chain,
+// never a time range that might include a concurrent but unrelated request.
+export function focusCall(root: SpanNode) {
+  const nodes = flattenTree([root])
+  const spans = nodes.map(n => n.span)
+  const origin = spans.reduce((first, s) =>
+    startDeltaMs(s.startTime, first) < 0 ? s.startTime : first, root.span.startTime)
+  return { nodes, origin, durationMs: elapsedMs(spans, origin) }
+}
+
+// Each occurrence remains selectable, even when many calls look identical.
+export function handlerOrdinals(handlers: SpanNode[]) {
+  const groups = new Map<string, string[]>()
+  for (const { span, request } of handlers) {
+    const { method, path } = request ?? handlerRequest(span)
+    if (!path) continue
+    const key = JSON.stringify([spanComponent(span), method, path])
+    const ids = groups.get(key) ?? []
+    ids.push(span.spanId)
+    groups.set(key, ids)
+  }
+  const ordinals = new Map<string, string>()
+  for (const ids of groups.values()) {
+    if (ids.length > 1) ids.forEach((id, i) => ordinals.set(id, `${i + 1}/${ids.length}`))
+  }
+  return ordinals
+}
 
 export function spanComponent(span: Span): string {
   if (span.name?.startsWith(EXEC_WASM_PREFIX)) return span.name.slice(EXEC_WASM_PREFIX.length).trim()
-  return span.component ?? ''
+  return span.attrs?.component_id ?? span.component ?? ''
+}
+
+/** Trace list and waterfall search cover the same evidence, including embedded events. */
+export function matchesSpan(span: Span, query: string): boolean {
+  const match = (value: string) => value.toLowerCase().includes(query)
+  const attributesMatch = (attrs?: Record<string, string>) =>
+    Object.entries(attrs ?? {}).some(([k, v]) => match(k) || match(String(v)))
+  return match(span.name) || match(span.spanId) || match(span.component ?? '') ||
+    attributesMatch(span.attrs) || !!span.events?.some(ev => match(ev.name) || attributesMatch(ev.attrs))
+}
+
+export function spanFailed(span: Span): boolean {
+  const status = span.attrs?.['http.response.status_code'] || span.attrs?.['http.status_code']
+  return span.status === 'ERROR' || /^5\d{2}$/.test(status ?? '')
+}
+
+/** Only include identifiers, status and timing, never arbitrary telemetry.
+ * Span names may be SQL. URLs, attributes and events may include
+ * user data. Limit component names to those actually in the manifest. */
+export function traceSummary(trace: TraceGroup, app: AppInfo | null, selectedSpanId?: string | null): string {
+  const manifestIds = new Set(app?.components?.map(c => c.id).filter(id => /^[a-z0-9][a-z0-9_-]*$/i.test(id)))
+  const components = [...trace.components].filter(id => manifestIds.has(id))
+  const lines = [
+    `Spin trace ${/^(?!0{32}$)[0-9a-f]{32}$/i.test(trace.traceId) ? trace.traceId : '(nonstandard ID)'}`,
+    `Start ${trace.timeEstimated ? '≈ ' : ''}${new Date(trace.startMs).toISOString()}`,
+    `Elapsed ${fmtDuration(trace.durationMs)} · ${trace.spanCount} ${trace.spanCount === 1 ? 'span' : 'spans'}${trace.incomplete ? ' · missing root' : ''}`,
+  ]
+  if (trace.responseMs !== undefined) {
+    const method = /^(GET|HEAD|POST|PUT|DELETE|CONNECT|OPTIONS|TRACE|PATCH)$/.test(trace.httpMethod ?? '') ? trace.httpMethod : 'HTTP'
+    const status = /^[1-5]\d{2}$/.test(trace.httpStatus ?? '') ? ' ' + trace.httpStatus : ''
+    lines.push(`${method}${status} · response ${fmtDuration(trace.responseMs)}`)
+  }
+  if (trace.clientRoot) lines.push('Client operation · caller not recorded')
+  if (components.length) lines.push('Components ' + components.slice(0, 12).join(', ') + (components.length > 12 ? ', …' : ''))
+  const handlers = trace.spans.filter(s => s.name.startsWith(EXEC_WASM_PREFIX))
+  const errors = trace.spans.filter(spanFailed)
+  const describe = (s: Span) => {
+    const component = spanComponent(s)
+    const fields = [manifestIds.has(component) ? component : 'span', fmtDuration(s.durationMs)]
+    if (/^(?!0{16}$)[0-9a-f]{16}$/i.test(s.spanId)) fields.push(s.spanId)
+    const delta = startDeltaMs(s.startTime, trace.spans[0].startTime)
+    fields.push('+' + (delta ? fmtDuration(delta) : '0ms'))
+    if (s.name.startsWith(EXEC_WASM_PREFIX)) fields.push('handler')
+    const status = s.attrs?.['http.response.status_code'] || s.attrs?.['http.status_code']
+    if (/^[1-5]\d{2}$/.test(status ?? '')) fields.push('HTTP ' + status)
+    if (s.status === 'ERROR') fields.push('OTel ERROR')
+    return fields.join(' · ')
+  }
+  if (handlers.length) {
+    const longest = handlers.reduce((a, b) => a.durationMs >= b.durationMs ? a : b)
+    lines.push(`Handlers ${handlers.length} · longest ${describe(longest)}`)
+  }
+  const selected = selectedSpanId && trace.spans.find(s => s.spanId === selectedSpanId)
+  const examples = errors.slice(0, 3)
+  const evidence = (s: Span) => describe(s) + (s === selected ? ' · selected' : '')
+  lines.push(`Errors ${errors.length}` + (examples.length ? ` · first ${evidence(examples[0])}` : ''))
+  for (const [i, span] of examples.slice(1).entries()) lines.push(`Error ${i + 2} · ${evidence(span)}`)
+  if (errors.length > examples.length) lines.push(`… and ${errors.length - examples.length} more`)
+  if (selected && !examples.includes(selected)) {
+    lines.push('Selected ' + describe(selected) + (spanFailed(selected) ? ' · error' : ''))
+  }
+  return lines.join('\n')
 }
 
 /** Count all descendants (children, grandchildren, etc.) of a node. */
@@ -122,17 +305,20 @@ export function descendantCount(node: SpanNode): number {
 // ─── Formatting ───────────────────────────────────────────────────────────────
 
 export function fmtDuration(ms: number): string {
-  if (ms < 1) return '<1ms'
+  if (ms > 0 && ms < 1) return fmtNs(Math.max(1, Math.round(ms * 1e6)))
+  if (ms === 0) return '<1ms'
   if (ms < 1000) return `${Math.round(ms)}ms`
   return `${(ms / 1000).toFixed(2)}s`
 }
 
+const clock = new Intl.DateTimeFormat('en-US', {
+  hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit',
+  // @ts-expect-error Supported by browsers, missing from the ES2020 lib.
+  fractionalSecondDigits: 3,
+})
+
 export function fmtTime(ms: number): string {
-  return new Date(ms).toLocaleTimeString('en-US', {
-    hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit',
-    // @ts-expect-error valid
-    fractionalSecondDigits: 3,
-  })
+  return Number.isFinite(ms) ? clock.format(ms) : '—'
 }
 
 export function fmtNs(ns: number): string {
@@ -145,6 +331,8 @@ export function fmtNs(ns: number): string {
 
 // Well-known OTel attrs to highlight prominently in span detail
 export const KEY_ATTRS = [
+  'component_id', 'server.address', 'url.full',
+  'http.request.method', 'url.path', 'http.response.status_code',
   'http.method', 'http.url', 'http.route', 'http.status_code',
   'rpc.method', 'db.statement', 'db.system',
   'error.message', 'exception.message', 'exception.type',

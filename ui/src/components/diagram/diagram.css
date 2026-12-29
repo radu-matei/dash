@@ -1,0 +1,35 @@
+.diagram-zoom {
+  display: inline-flex;
+  align-items: center;
+  font-variant-numeric: tabular-nums;
+  color: #475569;
+  border-radius: 8px;
+  border: 1px solid #dce3ee;
+  background: #fff;
+}
+.diagram-zoom button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 28px;
+  min-width: 28px;
+  padding: 0 6px;
+  font-size: 12px;
+  border-radius: 7px;
+}
+.diagram-zoom button:hover:not(:disabled) { background: #eff4f9; color: #0d203f; }
+.diagram-zoom button:disabled { opacity: .4; }
+.diagram-zoom .diagram-percent { min-width: 47px; }
+.diagram-zoom button:last-child { border-left: 1px solid #dce3ee; border-radius: 0 7px 7px 0; }
+
+[data-diagram=true] {
+  touch-action: pan-x pan-y;
+  cursor: grab;
+  user-select: none;
+  -webkit-user-select: none;
+}
+[data-diagram=true]:focus-visible { outline: 2px solid #087465; outline-offset: -2px; }
+[data-diagram=true][data-manual=true] { overflow: hidden; }
+[data-diagram=true][data-dragging=true], [data-diagram=true][data-dragging=true] * { cursor: grabbing; }
+.diagram-stage { position: relative; flex: none; overflow: clip; margin: auto; }
+.diagram-plane { position: absolute; transform-origin: 0 0; }

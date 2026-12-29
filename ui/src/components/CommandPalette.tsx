@@ -1,33 +1,35 @@
 import {
-  createContext, useCallback, useContext, useEffect, useMemo, useRef, useState,
+  createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState,
   type ReactNode,
 } from 'react'
 import { createPortal } from 'react-dom'
 import { useNavigate } from 'react-router-dom'
 import {
-  Activity, ArrowRight, Database, ExternalLink, FlaskConical, Globe,
-  Hammer, Key, LayoutDashboard, Package, Plus, RefreshCw, ScrollText,
-  Search, Sparkles, Trash2, TrendingUp, Zap,
+  Activity, ArrowDown, ArrowUp, CornerDownLeft, Box, Braces, Database, ExternalLink, Globe,
+  Hammer, Key, KeyRound, type LucideIcon, Plus, RefreshCw, ScrollText,
+  Search, Sparkles, Trash2, X, Zap,
 } from 'lucide-react'
+import { navigation } from './navigation'
+import { outboundHost } from './overview/model'
 import { useAppStore } from '../store/appContext'
 import { useLogStore } from '../store/logContext'
 import { restartSpin, buildAndRestart } from '../api/client'
 
-// ─── Types ───────────────────────────────────────────────────────────────────
+import { searchCommands, scopes, type Scope } from './commandSearch'
+import './command-palette.css'
 
-type Category = 'page' | 'action' | 'component' | 'variable' | 'service'
-
-interface PaletteItem {
+type PaletteItem = {
   id: string
-  category: Category
+  category: Exclude<Scope, 'all'>
   label: string
   description?: string
-  Icon: React.FC<{ className?: string }>
+  Icon: LucideIcon
   shortcut?: string
+  keywords?: string
+  alias?: string
+  intent?: string
   onSelect: () => void
 }
-
-// ─── Context (so Layout can open the palette programmatically) ────────────────
 
 interface CommandPaletteContextValue {
   open: () => void
@@ -39,413 +41,242 @@ export const useCommandPalette = () => useContext(CommandPaletteCtx)
 export function CommandPaletteProvider({ children }: { children: ReactNode }) {
   const [isOpen, setIsOpen] = useState(false)
   const open = useCallback(() => setIsOpen(true), [])
+  const close = useCallback(() => setIsOpen(false), [])
   return (
     <CommandPaletteCtx.Provider value={{ open }}>
       {children}
-      <CommandPaletteInner isOpen={isOpen} onClose={() => setIsOpen(false)} onOpen={open} />
+      <CommandPaletteInner isOpen={isOpen} onClose={close} onOpen={open} />
     </CommandPaletteCtx.Provider>
   )
 }
 
-// ─── Category labels ─────────────────────────────────────────────────────────
+const modKey = /Mac|iPod|iPhone|iPad/.test(navigator.userAgent) ? '⌘' : 'Ctrl+'
+const kinds = { page: 'Page', action: 'Action', component: 'Component', service: 'Service', variable: 'Variable' }
 
-const CATEGORY_LABELS: Record<Category, string> = {
-  page: 'Pages',
-  action: 'Actions',
-  component: 'Components',
-  variable: 'Variables',
-  service: 'Services',
-}
-
-const CATEGORY_ORDER: Category[] = ['page', 'action', 'component', 'variable', 'service']
-
-function highlightMatch(text: string, query: string): React.ReactNode {
+function highlight(text: string, query: string) {
   if (!query) return text
-  const idx = text.toLowerCase().indexOf(query.toLowerCase())
-  if (idx === -1) return text
-  return (
-    <>
-      {text.slice(0, idx)}
-      <mark className="bg-spin-seagreen/25 text-inherit rounded-sm px-px">{text.slice(idx, idx + query.length)}</mark>
-      {text.slice(idx + query.length)}
-    </>
-  )
+  const term = query.toLowerCase().split(/\s+/).find(t => text.toLowerCase().includes(t))
+  if (!term) return text
+  const start = text.toLowerCase().indexOf(term)
+  const end = start + term.length
+  return <>{text.slice(0, start)}<mark>{text.slice(start, end)}</mark>{text.slice(end)}</>
 }
 
-const isMac = typeof navigator !== 'undefined' && /Mac|iPod|iPhone|iPad/.test(navigator.userAgent)
-const modKey = isMac ? '⌘' : 'Ctrl+'
-
-// ─── Inner component ─────────────────────────────────────────────────────────
-
-function CommandPaletteInner({
-  isOpen, onClose, onOpen,
-}: {
+function CommandPaletteInner({ isOpen, onClose, onOpen }: {
   isOpen: boolean
   onClose: () => void
   onOpen: () => void
 }) {
   const navigate = useNavigate()
-  const { app, notifyRestart, notifyBuilding } = useAppStore()
+  const { app, appUrl, notifyRestart, notifyBuilding } = useAppStore()
   const { clear: clearLogs } = useLogStore()
-
+  const busy = app?.status === 'restarting' || app?.status === 'building'
   const [query, setQuery] = useState('')
-  const [selectedIndex, setSelectedIndex] = useState(0)
+  const [scope, setScope] = useState<Scope>('all')
+  const [limit, setLimit] = useState(60)
+  const [selected, setSelected] = useState<string>()
+  const inputRef = useRef<HTMLInputElement>(null)
+  const listRef = useRef<HTMLDivElement>(null)
+  const dialog = useRef<HTMLDialogElement>(null)
+  const opener = useRef<HTMLElement | null>(null)
+  const q = query.trim()
+  const traceId = /^[a-f0-9]{32}$/i.test(q) ? q.toLowerCase() : ''
 
-  const inputRef = useRef<HTMLInputElement>(null!)
-  const listRef = useRef<HTMLDivElement>(null!)
-
-  // ── Reset state on open ────────────────────────────────────────────────────
-  useEffect(() => {
-    if (isOpen) {
-      setQuery('')
-      setSelectedIndex(0)
-      requestAnimationFrame(() => inputRef.current?.focus())
+  useLayoutEffect(() => {
+    if (!isOpen) {
+      opener.current?.focus({ preventScroll: true })
+      opener.current = null
+      return
     }
+    const el = dialog.current!
+    opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    setLimit(60)
+    setQuery('')
+    setScope('all')
+    setSelected(undefined)
+    el.showModal()
+    inputRef.current?.focus()
+    return () => el.close()
   }, [isOpen])
 
-  // ── Global keyboard shortcut ───────────────────────────────────────────────
+  const restart = useCallback(() => restartSpin().then(notifyRestart).catch(() => navigate('/logs')), [notifyRestart, navigate])
+  const build = useCallback(() => buildAndRestart().then(notifyBuilding).catch(() => navigate('/logs')), [notifyBuilding, navigate])
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key === 'k') {
+      if (e.defaultPrevented || (!e.metaKey && !e.ctrlKey) || e.isComposing) return
+      if (!isOpen && document.querySelector('dialog[open], [aria-modal="true"]')) return
+      const key = e.key.toLowerCase()
+      if (key === 'k') {
         e.preventDefault()
         isOpen ? onClose() : onOpen()
-      }
-      // Global action shortcuts (only when palette is NOT open)
-      if (!isOpen && (e.metaKey || e.ctrlKey) && e.shiftKey) {
-        if (e.key === 'r' || e.key === 'R') {
-          e.preventDefault()
-          restartSpin().catch(() => {}); notifyRestart()
-        }
-        if (e.key === 'b' || e.key === 'B') {
-          e.preventDefault()
-          buildAndRestart().catch(() => {}); notifyBuilding()
-        }
+      } else if (!isOpen && !busy && e.shiftKey && (key === 'b' || key === 'r')) {
+        e.preventDefault()
+        if (!e.repeat) void (key === 'b' ? build() : restart())
       }
     }
     document.addEventListener('keydown', handler)
     return () => document.removeEventListener('keydown', handler)
-  }, [isOpen, onClose, onOpen, notifyRestart, notifyBuilding])
+  }, [isOpen, busy, onClose, onOpen, restart, build])
 
-  // ── Build result items ─────────────────────────────────────────────────────
-
-  const exec = useCallback((fn: () => void) => {
-    onClose()
-    fn()
-  }, [onClose])
-
-  const items = useMemo((): PaletteItem[] => {
-    const q = query.toLowerCase().trim()
+  const entries = useMemo((): PaletteItem[] => {
+    if (!isOpen) return []
     const out: PaletteItem[] = []
-
-    // ── Pages ──────────────────────────────────────────────────────────────
-    const pages: PaletteItem[] = [
-      { id: 'p-overview', category: 'page', label: 'Overview', Icon: LayoutDashboard, onSelect: () => exec(() => navigate('/app')) },
-      { id: 'p-logs', category: 'page', label: 'Logs', Icon: ScrollText, onSelect: () => exec(() => navigate('/logs')) },
-      { id: 'p-traces', category: 'page', label: 'Traces', Icon: Activity, onSelect: () => exec(() => navigate('/traces')) },
-      { id: 'p-metrics', category: 'page', label: 'Metrics', Icon: TrendingUp, onSelect: () => exec(() => navigate('/metrics')) },
-      { id: 'p-kv', category: 'page', label: 'KV Explorer', Icon: Database, onSelect: () => exec(() => navigate('/kv')) },
-      { id: 'p-tests', category: 'page', label: 'HTTP Tests', Icon: FlaskConical, onSelect: () => exec(() => navigate('/tests')) },
-    ]
-    if (!q) {
-      out.push(...pages)
-    } else {
-      out.push(...pages.filter(p => p.label.toLowerCase().includes(q)))
+    const go = (path: string) => () => navigate(path)
+    if (traceId) out.push({
+      id: 'trace-id', category: 'page', label: 'Open trace', description: traceId, alias: traceId,
+      Icon: Activity, onSelect: go('/traces?trace=' + traceId),
+    })
+    for (const section of navigation) for (const page of section.items) {
+      out.push({ ...page, category: 'page', id: 'page-' + page.to, onSelect: go(page.to) })
     }
 
-    // ── Actions ────────────────────────────────────────────────────────────
-    const actions: PaletteItem[] = [
-      { id: 'a-restart', category: 'action', label: 'Restart Spin', description: 'Restart the Spin process', Icon: RefreshCw, shortcut: `${modKey}⇧R`, onSelect: () => exec(() => { restartSpin().catch(() => {}); notifyRestart() }) },
-      { id: 'a-build', category: 'action', label: 'Build & Restart', description: 'Run spin build, then restart', Icon: Hammer, shortcut: `${modKey}⇧B`, onSelect: () => exec(() => { buildAndRestart().catch(() => {}); notifyBuilding() }) },
-      { id: 'a-clear-logs', category: 'action', label: 'Clear Logs', description: 'Clear all log output', Icon: Trash2, onSelect: () => exec(clearLogs) },
-      { id: 'a-error-traces', category: 'action', label: 'Show Error Traces', description: 'View traces with errors', Icon: Zap, onSelect: () => exec(() => navigate('/traces?errors=1')) },
-    ]
-    if (app?.listenAddr) {
-      actions.push({
-        id: 'a-open-app', category: 'action', label: 'Open App', description: app.listenAddr.replace(/^https?:\/\//, ''),
-        Icon: ExternalLink, onSelect: () => exec(() => window.open(app.listenAddr!, '_blank')),
+    const shortcuts: PaletteItem[] = []
+    const services = new Map<string, PaletteItem>()
+    for (const c of app?.components ?? []) {
+      const component = encodeURIComponent(c.id)
+      const triggers = (app?.triggers ?? []).filter(t => t.component === c.id).map(t =>
+        [t.type.toUpperCase(), t.route || t.channel || (t.private && 'Private')].filter(Boolean).join(' '))
+      out.push({
+        id: 'c-' + c.id, category: 'component', label: c.id, Icon: Box,
+        description: triggers.join(' · ') || c.source, keywords: 'component ' + c.source,
+        onSelect: go('/app?component=' + component),
+      })
+      for (const [intent, Icon, page] of [['logs', ScrollText, '/logs'], ['traces', Activity, '/traces']] as const) {
+        shortcuts.push({
+          id: intent + '-' + c.id, category: 'action', label: c.id + ' ' + intent, intent,
+          description: 'Filter by component', Icon, onSelect: go(page + '?component=' + component),
+        })
+      }
+      function service(type: string, name: string, description: string, Icon: LucideIcon, label = name) {
+        const id = type + ':' + name
+        const existing = services.get(id)
+        if (existing) {
+          existing.description += ', ' + c.id
+          return
+        }
+        services.set(id, {
+          id, category: 'service', label, Icon, description: description + ' · ' + c.id, keywords: type + ' ' + name,
+          onSelect: go('/app?select=' + type + ':' + encodeURIComponent(name)),
+        })
+      }
+      for (const store of c.keyValueStores ?? []) service('kv', store, 'Key-value store', KeyRound)
+      for (const db of c.sqliteDatabases ?? []) service('sqlite', db, 'SQLite database', Database)
+      for (const model of c.aiModels ?? []) service('ai', model, 'AI model · LLM', Sparkles)
+      for (const host of c.allowedOutboundHosts ?? []) {
+        const resolved = outboundHost(host, app?.overviewVariables)
+        service('host', host, 'Outbound host' + (resolved.refs.length ? ' · ' + host : ''), Globe, resolved.value ?? host)
+      }
+    }
+
+    out.push(...services.values())
+    const variables = new Map(app?.overviewVariables?.map(v => [v.key, v]))
+    for (const key of app?.variableKeys ?? []) {
+      const v = variables.get(key)
+      out.push({
+        id: 'v-' + key, category: 'variable', label: key, Icon: v?.secret ? Key : Braces,
+        description: v?.secret ? 'Secret' : v?.source || 'Application variable',
+        onSelect: go('/app?select=variable:' + encodeURIComponent(key)),
       })
     }
-    if (app?.allowMutations) {
-      actions.push(
-        { id: 'a-add-component', category: 'action', label: 'Add Component', description: 'Add a new component from a template', Icon: Plus, onSelect: () => exec(() => navigate('/app?dialog=add-component')) },
-        { id: 'a-add-variable', category: 'action', label: 'Add Variable', description: 'Add a new application variable', Icon: Key, onSelect: () => exec(() => navigate('/app?dialog=add-variable')) },
-        { id: 'a-add-service', category: 'action', label: 'Add Service Binding', description: 'Add a KV, SQLite, AI, or outbound host binding', Icon: Database, onSelect: () => exec(() => navigate('/app?dialog=add-service')) },
-      )
-    }
-    if (!q) {
-      out.push(...actions)
-    } else {
-      out.push(...actions.filter(a =>
-        a.label.toLowerCase().includes(q) || a.description?.toLowerCase().includes(q),
-      ))
-    }
 
-    // ── Components ─────────────────────────────────────────────────────────
-    if (app?.components.length) {
-      const compItems: PaletteItem[] = []
-      for (const c of app.components) {
-        const trigger = app.triggers.find(t => t.component === c.id)
-        const desc = trigger ? `${trigger.type.toUpperCase()} ${trigger.route ?? trigger.channel ?? ''}`.trim() : c.source
-        compItems.push({
-          id: `c-${c.id}`, category: 'component' as Category, label: c.id,
-          description: desc, Icon: Package,
-          onSelect: () => exec(() => navigate(`/app?component=${encodeURIComponent(c.id)}`)),
-        })
-        compItems.push({
-          id: `c-${c.id}-logs`, category: 'component' as Category,
-          label: `${c.id} logs`,
-          description: `View logs for ${c.id}`, Icon: ScrollText,
-          onSelect: () => exec(() => navigate(`/logs?component=${encodeURIComponent(c.id)}`)),
-        })
-        compItems.push({
-          id: `c-${c.id}-traces`, category: 'component' as Category,
-          label: `${c.id} traces`,
-          description: `View traces for ${c.id}`, Icon: Activity,
-          onSelect: () => exec(() => navigate(`/traces?component=${encodeURIComponent(c.id)}`)),
-        })
-      }
-      if (q) {
-        out.push(...compItems.filter(c =>
-          c.label.toLowerCase().includes(q) || c.description?.toLowerCase().includes(q),
-        ))
-      }
-    }
-
-    // ── Variables ───────────────────────────────────────────────────────────
-    if (app?.variableKeys.length) {
-      const vars: PaletteItem[] = app.variableKeys.map(k => ({
-        id: `v-${k}`, category: 'variable' as Category, label: k,
-        description: 'Application variable', Icon: Key,
-        onSelect: () => exec(() => navigate(`/app?select=variable:${encodeURIComponent(k)}`)),
-      }))
-      if (q) {
-        out.push(...vars.filter(v => v.label.toLowerCase().includes(q)))
-      }
-    }
-
-    // ── Services (KV, SQLite, AI models, outbound hosts) ────────────────────
-    if (app?.components.length && q) {
-      const seen = new Set<string>()
-
-      for (const c of app.components) {
-        for (const store of c.keyValueStores ?? []) {
-          const id = `s-kv-${store}`
-          if (seen.has(id)) continue
-          seen.add(id)
-          const searchable = `${store} key value kv`.toLowerCase()
-          if (!searchable.includes(q)) continue
-          out.push({
-            id, category: 'service', label: store,
-            description: `Key-Value store · used by ${c.id}`, Icon: Database,
-            onSelect: () => exec(() => navigate(`/app?select=kv:${encodeURIComponent(store)}`)),
-          })
-        }
-
-        for (const db of c.sqliteDatabases ?? []) {
-          const id = `s-sql-${db}`
-          if (seen.has(id)) continue
-          seen.add(id)
-          const searchable = `${db} sqlite database`.toLowerCase()
-          if (!searchable.includes(q)) continue
-          out.push({
-            id, category: 'service', label: db,
-            description: `SQLite database · used by ${c.id}`, Icon: Database,
-            onSelect: () => exec(() => navigate(`/app?select=sqlite:${encodeURIComponent(db)}`)),
-          })
-        }
-
-        for (const model of c.aiModels ?? []) {
-          const id = `s-ai-${model}`
-          if (seen.has(id)) continue
-          seen.add(id)
-          const searchable = `${model} ai model llm`.toLowerCase()
-          if (!searchable.includes(q)) continue
-          out.push({
-            id, category: 'service', label: model,
-            description: `AI model · used by ${c.id}`, Icon: Sparkles,
-            onSelect: () => exec(() => navigate(`/app?select=ai:${encodeURIComponent(model)}`)),
-          })
-        }
-
-        for (const host of c.allowedOutboundHosts ?? []) {
-          const id = `s-host-${host}`
-          if (seen.has(id)) continue
-          seen.add(id)
-          const searchable = `${host} outbound host network`.toLowerCase()
-          if (!searchable.includes(q)) continue
-          out.push({
-            id, category: 'service', label: host,
-            description: `Outbound host · allowed by ${c.id}`, Icon: Globe,
-            onSelect: () => exec(() => navigate(`/app?select=host:${encodeURIComponent(host)}`)),
-          })
-        }
-      }
-    }
-
+    out.push({ id: 'errors', category: 'action', label: 'Show Error Traces', Icon: Zap, onSelect: go('/traces?errors=1') })
+    if (appUrl) out.push({
+      id: 'open', category: 'action', label: 'Open App', description: appUrl.replace(/^https?:\/\//, ''),
+      Icon: ExternalLink, onSelect: () => window.open(appUrl, '_blank', 'noopener'),
+    })
+    if (app?.allowMutations) out.push(
+      { id: 'add-component', category: 'action', label: 'Add Component', description: 'Start from a template', Icon: Plus, onSelect: go('/app?dialog=add-component') },
+      { id: 'add-variable', category: 'action', label: 'Add Variable', description: 'Declare an application variable', Icon: Key, onSelect: go('/app?dialog=add-variable') },
+      { id: 'add-service', category: 'action', label: 'Add Service Binding', description: 'Bind KV, SQLite, AI or an outbound host', Icon: Database, onSelect: go('/app?dialog=add-service') },
+    )
+    if (!busy) out.push(
+      { id: 'restart', category: 'action', label: 'Restart Spin', Icon: RefreshCw, shortcut: modKey + '⇧R', onSelect: restart },
+      { id: 'build', category: 'action', label: 'Build & Restart', description: 'Run spin build, then restart', Icon: Hammer, shortcut: modKey + '⇧B', onSelect: build },
+    )
+    out.push({ id: 'clear', category: 'action', label: 'Clear Logs', Icon: Trash2, onSelect: clearLogs }, ...shortcuts)
     return out
-  }, [query, app, navigate, exec, clearLogs])
+  }, [isOpen, app, appUrl, traceId, navigate, busy, build, restart, clearLogs])
 
-  // ── Group items by category ────────────────────────────────────────────────
-
-  const grouped = useMemo(() => {
-    const map = new Map<Category, PaletteItem[]>()
-    for (const item of items) {
-      const arr = map.get(item.category) ?? []
-      arr.push(item)
-      map.set(item.category, arr)
-    }
-    return CATEGORY_ORDER.filter(c => map.has(c)).map(c => ({
-      category: c,
-      label: CATEGORY_LABELS[c],
-      items: map.get(c)!,
-    }))
-  }, [items])
-
-  // ── Clamp selection ────────────────────────────────────────────────────────
-  useEffect(() => {
-    setSelectedIndex(idx => Math.min(idx, Math.max(0, items.length - 1)))
-  }, [items.length])
-
-  // ── Scroll selected item into view ─────────────────────────────────────────
-  useEffect(() => {
-    const el = listRef.current?.querySelector('[data-selected="true"]')
-    el?.scrollIntoView({ block: 'nearest' })
-  }, [selectedIndex])
-
-  // ── Keyboard navigation inside the palette ─────────────────────────────────
+  const matches = useMemo(() => searchCommands(entries, q, scope), [entries, q, scope])
+  const current = Math.max(0, selected ? matches.findIndex(item => item.id === selected) : 0)
+  const active = matches[current]
+  const reset = () => {
+    setSelected(undefined)
+    setLimit(60)
+    if (listRef.current) listRef.current.scrollTop = 0
+  }
+  const chooseScope = (next: Scope) => {
+    setScope(next)
+    reset()
+    inputRef.current?.focus()
+  }
+  const choose = (item: PaletteItem) => { onClose(); item.onSelect() }
+  const findIn = (path: string) => { onClose(); navigate(path + '?' + new URLSearchParams({ search: q })) }
   const onKeyDown = (e: React.KeyboardEvent) => {
-    switch (e.key) {
-      case 'ArrowDown':
-        e.preventDefault()
-        setSelectedIndex(i => (i + 1) % (items.length || 1))
-        break
-      case 'ArrowUp':
-        e.preventDefault()
-        setSelectedIndex(i => (i - 1 + (items.length || 1)) % (items.length || 1))
-        break
-      case 'Enter':
-        e.preventDefault()
-        items[selectedIndex]?.onSelect()
-        break
-      case 'Escape':
-        e.preventDefault()
-        onClose()
-        break
+    if (e.nativeEvent.isComposing || !active) return
+    if (e.key === 'Enter') {
+      e.preventDefault()
+      choose(active)
+    } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault()
+      const index = (current + (e.key === 'ArrowDown' ? 1 : -1) + matches.length) % matches.length
+      setSelected(matches[index].id)
+      requestAnimationFrame(() => listRef.current?.querySelector('[aria-selected=true]')?.scrollIntoView({ block: 'nearest' }))
     }
   }
 
   if (!isOpen) return null
-
-  let flatIdx = 0
-
+  const count = matches.length
   return createPortal(
-    <div
-      className="fixed inset-0 z-50 flex items-start justify-center pt-[15vh] px-4"
-      onClick={onClose}
-    >
-      {/* Backdrop */}
-      <div className="absolute inset-0 bg-spin-oxfordblue/40 backdrop-blur-sm" />
-
-      {/* Modal */}
-      <div
-        className="relative w-full max-w-xl bg-white rounded-xl shadow-2xl border border-gray-200 overflow-hidden flex flex-col"
-        style={{ maxHeight: '60vh' }}
-        onClick={e => e.stopPropagation()}
-        onKeyDown={onKeyDown}
-      >
-        {/* Search input */}
-        <div className="flex items-center gap-3 px-4 py-3 border-b border-gray-200">
-          <Search className="w-4 h-4 text-gray-400 shrink-0" />
-          <input
-            ref={inputRef}
-            type="text"
-            className="input flex-1 border-0 shadow-none bg-transparent text-sm text-gray-900 placeholder-gray-400 outline-none"
-            placeholder="Search pages, actions, components, services…"
-            value={query}
-            onChange={e => { setQuery(e.target.value); setSelectedIndex(0) }}
-          />
-          <kbd className="hidden sm:inline-flex items-center px-1.5 py-0.5 rounded border border-gray-200 bg-gray-50 text-[10px] font-mono text-gray-400">
-            esc
-          </kbd>
+    <dialog ref={dialog} className="command-palette" aria-label="Command palette"
+      onCancel={e => { e.preventDefault(); onClose() }} onClick={e => { if (e.target === e.currentTarget) onClose() }}>
+      <div className="command-box">
+        <div className="command-input">
+          <Search size={20} aria-hidden />
+          <input ref={inputRef} role="combobox" aria-expanded="true" aria-controls="command-results" aria-autocomplete="list"
+            aria-label="Search commands" aria-activedescendant={active ? 'command-' + current : undefined}
+            autoComplete="off" spellCheck={false} value={query} onChange={e => { setQuery(e.target.value); reset() }}
+            onKeyDown={onKeyDown} placeholder="Find a component, page or trace ID…" />
+          {query && <button aria-label="Clear search" onClick={() => { setQuery(''); chooseScope(scope) }}><X size={15} /></button>}
+          <button aria-label="Close search" onClick={onClose}><kbd>Esc</kbd></button>
         </div>
-
-        {/* Results */}
-        <div ref={listRef} className="flex-1 overflow-y-auto overscroll-contain py-1">
-          {items.length === 0 ? (
-            <div className="flex flex-col items-center justify-center py-12 text-gray-400 gap-2">
-              <Search className="w-6 h-6 opacity-30" />
-              <p className="text-sm">No results for &ldquo;{query}&rdquo;</p>
-            </div>
-          ) : (
-            grouped.map(group => {
-              return (
-                <div key={group.category}>
-                  <p className="px-4 pt-3 pb-1 text-[11px] font-semibold text-gray-400 uppercase tracking-wider">
-                    {group.label}
-                  </p>
-                  {group.items.map(item => {
-                    const idx = flatIdx++
-                    const isSelected = idx === selectedIndex
-                    return (
-                      <button
-                        key={item.id}
-                        data-selected={isSelected}
-                        className={`w-full flex items-center gap-3 px-4 py-2 text-left transition-colors ${
-                          isSelected
-                            ? 'bg-spin-seagreen/10 text-spin-oxfordblue'
-                            : 'text-gray-700 hover:bg-gray-50'
-                        }`}
-                        onClick={item.onSelect}
-                        onMouseEnter={() => setSelectedIndex(idx)}
-                      >
-                        <item.Icon className={`w-4 h-4 shrink-0 ${isSelected ? 'text-spin-midgreen' : 'text-gray-400'}`} />
-                        <div className="flex-1 min-w-0">
-                          <div className={`text-sm truncate ${item.category === 'service' ? 'font-mono text-xs' : 'font-medium'}`}>
-                            {highlightMatch(item.label, query)}
-                          </div>
-                          {item.description && (
-                            <div className="text-xs text-gray-400 truncate mt-0.5">
-                              {highlightMatch(item.description, query)}
-                            </div>
-                          )}
-                        </div>
-                        {item.shortcut && (
-                          <kbd className="hidden sm:inline-flex items-center px-1.5 py-0.5 rounded border border-gray-200 bg-gray-50 text-[10px] font-mono text-gray-400 shrink-0">
-                            {item.shortcut}
-                          </kbd>
-                        )}
-                        <ArrowRight className={`w-3 h-3 shrink-0 ${isSelected ? 'text-spin-midgreen' : 'text-transparent'}`} />
-                      </button>
-                    )
-                  })}
-                </div>
-              )
-            })
-          )}
+        <div className="command-scopes" role="group" aria-label="Search in">
+          {(Object.keys(scopes) as Scope[]).map(s =>
+            <button key={s} onClick={() => chooseScope(s)} aria-pressed={scope === s}>{scopes[s]}</button>)}
         </div>
-
-        {/* Footer */}
-        <div className="flex items-center gap-4 px-4 py-2 border-t border-gray-100 bg-gray-50 text-[11px] text-gray-400">
-          <span className="flex items-center gap-1">
-            <kbd className="px-1 py-px rounded border border-gray-200 bg-white font-mono">↑</kbd>
-            <kbd className="px-1 py-px rounded border border-gray-200 bg-white font-mono">↓</kbd>
-            navigate
-          </span>
-          <span className="flex items-center gap-1">
-            <kbd className="px-1 py-px rounded border border-gray-200 bg-white font-mono">↵</kbd>
-            select
-          </span>
-          <span className="flex items-center gap-1">
-            <kbd className="px-1 py-px rounded border border-gray-200 bg-white font-mono">esc</kbd>
-            close
-          </span>
-          <span className="ml-auto flex items-center gap-1">
-            <kbd className="px-1 py-px rounded border border-gray-200 bg-white font-mono">{modKey}K</kbd>
-            toggle
-          </span>
+        <div className="command-caption" role="status">
+          {q ? count + (count === 1 ? ' match' : ' matches') : scope === 'all' ? 'Jump to' : scopes[scope] + ' · ' + count}
         </div>
+        <div ref={listRef} role="listbox" id="command-results" aria-label="Commands" onScroll={e => {
+          const el = e.currentTarget
+          if (el.scrollTop + el.clientHeight > el.scrollHeight - 100 && limit < count) setLimit(limit + 60)
+        }}>
+          {matches.slice(0, Math.max(limit, current + 1)).map((item, index) =>
+            <div key={item.id} id={'command-' + index} role="option" aria-selected={current === index} data-selected={current === index}
+              aria-setsize={count} aria-posinset={index+1} data-kind={item.category}
+              onPointerMove={e => { if (e.pointerType === 'mouse' && (e.movementX || e.movementY)) setSelected(item.id) }}
+              onClick={() => choose(item)}>
+              <span className="command-icon"><item.Icon size={17} aria-hidden /></span>
+              <span className="command-label" title={[item.label, item.description].filter(Boolean).join(' · ')}>
+                <strong>{highlight(item.label, q)}</strong>
+                {item.description && <small>{highlight(item.description, q)}</small>}
+              </span>
+              <span className="command-kind">{item.shortcut ? <kbd>{item.shortcut}</kbd> : kinds[item.category]}</span>
+              {index === current && <CornerDownLeft size={15} aria-hidden />}
+            </div>)}
+        </div>
+        {!count && <div className="command-empty">
+          <strong>No matches here</strong>
+          {scope !== 'all' ? <button onClick={() => chooseScope('all')}>Search all</button> : 'Try a component name, route or trace ID.'}
+        </div>}
+        <footer>
+          <span><kbd><ArrowUp size={12}/></kbd><kbd><ArrowDown size={12}/></kbd> Move <kbd>Enter</kbd> Open</span>
+          {q ? <div>Search in
+            <button onClick={() => findIn('/traces')}><Activity size={14} />Traces</button>
+            <button onClick={() => findIn('/logs')}><ScrollText size={14} />Logs</button>
+          </div> : <small>Tip · Try “logs” and a component name</small>}
+        </footer>
       </div>
-    </div>,
-    document.body,
+    </dialog>, document.body,
   )
 }

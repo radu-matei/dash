@@ -1,51 +1,63 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { useNavigate, useSearchParams } from 'react-router-dom'
-import { Braces, Check, ChevronDown, ChevronRight, Clock, Copy, Cpu, Pause, Search, Settings2, Trash2, X } from 'lucide-react'
+import { Fragment, memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { Link, useSearchParams } from 'react-router-dom'
+import { Activity, Braces, ChevronDown, ChevronRight, Clock, ScrollText, Search, Trash2, Workflow, X } from 'lucide-react'
 import { useLogStore } from '../store/logContext'
 import { useAppStore } from '../store/appContext'
 import type { LogLine } from '../api/client'
-import { componentTw } from '../componentColors'
-
-// ─── ANSI stripping ───────────────────────────────────────────────────────────
-
-const ANSI_RE = /\x1B\[[0-9;]*[A-Za-z]/g
-const strip = (s: string) => s.replace(ANSI_RE, '')
+import { componentHex } from '../componentColors'
+import ComponentTabs from './ComponentTabs'
+import CopyButton from './CopyButton'
+import { LiveButton, PageTitle, SearchField } from './Workspace'
+import './observability.css'
+import { fmtTime, stripAnsi } from './traces/traceUtils'
+import { CONTEXT_LINES, LEVEL_OPTS, countNewLogs, filterLogs, logLevel, type Level } from './logFilter'
 
 // ─── Log level types and detection ───────────────────────────────────────────
-
-type Level = 'ERROR' | 'WARN' | 'INFO' | 'DEBUG' | 'TRACE'
 
 export interface ParsedLine {
   id: number
   raw: LogLine
   timestamp: string | null
   timestampMs: number | null
+  timeEstimated?: boolean
   level: Level | null
   source: string | null
   message: string
 }
 
-const RUST_LOG_RE  = /^(\d{4}-\d{2}-\d{2}T[\d:.]+Z)\s+(ERROR|WARN|INFO|DEBUG|TRACE)\s+([^\s:]+):\s+([\s\S]*)$/
+const RUST_LOG_RE  = /^(\d{4}-\d{2}-\d{2}T[\d:.]+Z)\s+(ERROR|WARN|INFO|DEBUG|TRACE)\s+(\S+):\s+([\s\S]*)$/
 const TIMESTAMP_RE = /^(\d{4}-\d{2}-\d{2}T[\d:.]+Z)/
 
-const LEVEL_ORDER: Record<Level, number> = { ERROR: 0, WARN: 1, INFO: 2, DEBUG: 3, TRACE: 4 }
-
+// Appending a log leaves earlier records unchanged. Keep their React keys
+// stable so live traffic never resets an expanded JSON object or a copy result.
+const parsed = new WeakMap<LogLine, ParsedLine>()
 let seq = 0
 
 export function parseLogLine(raw: LogLine): ParsedLine {
-  const id = ++seq
-  const clean = strip(raw.line)
+  const previous = parsed.get(raw)
+  if (previous) return previous
+  const result = parseLine(raw, ++seq)
+  parsed.set(raw, result)
+  return result
+}
+
+function parseLine(raw: LogLine, id: number): ParsedLine {
+  const clean = stripAnsi(raw.line)
 
   const rust = clean.match(RUST_LOG_RE)
   if (rust) {
     const ts = parseIso(rust[1])
-    return { id, raw, timestamp: fmtMs(ts), timestampMs: ts, level: rust[2] as Level, source: rust[3], message: rust[4] }
+    return { id, raw, timestamp: fmtTime(ts), timestampMs: ts, level: rust[2] as Level, source: rust[3], message: rust[4] }
   }
 
   const tsMatch = clean.match(TIMESTAMP_RE)
-  const ts = tsMatch ? parseIso(tsMatch[1]) : (raw.receivedAt ?? null)
+  const ts = tsMatch ? parseIso(tsMatch[1]) : (raw.timestampMs ?? raw.receivedAt ?? null)
   const rest = tsMatch ? clean.slice(tsMatch[1].length).trimStart() : clean
-  return { id, raw, timestamp: ts ? fmtMs(ts) : null, timestampMs: ts, level: detectLevel(clean), source: null, message: rest }
+  return {
+    id, raw, timestamp: ts === null ? null : fmtTime(ts), timestampMs: ts,
+    timeEstimated: !tsMatch && raw.timestampMs == null && ts !== null,
+    level: detectLevel(clean), source: null, message: rest,
+  }
 }
 
 // Word-boundary regexes prevent false positives (e.g. "thiserror" ≠ ERROR).
@@ -67,16 +79,6 @@ function detectLevel(line: string): Level | null {
 
 function parseIso(iso: string): number { return new Date(iso).getTime() }
 
-function fmtMs(ms: number): string {
-  try {
-    return new Date(ms).toLocaleTimeString('en-US', {
-      hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit',
-      // @ts-expect-error -- valid
-      fractionalSecondDigits: 3,
-    })
-  } catch { return '' }
-}
-
 // ─── Visual helpers ───────────────────────────────────────────────────────────
 
 const LEVEL_BADGE: Record<Level, string> = {
@@ -84,16 +86,16 @@ const LEVEL_BADGE: Record<Level, string> = {
   WARN:  'badge-amber',
   INFO:  'badge-blue',
   DEBUG: 'badge-gray',
-  TRACE: 'badge-gray opacity-60',
+  TRACE: 'badge-gray',
 }
 const LEVEL_ROW: Record<Level, string> = {
-  ERROR: 'bg-red-50/50', WARN: 'bg-amber-50/30', INFO: '', DEBUG: '', TRACE: 'opacity-60',
+  ERROR: 'logs-error', WARN: 'logs-warn', INFO: '', DEBUG: '', TRACE: '',
 }
 
-function LevelBadge({ level }: { level: Level | null }) {
-  if (!level) return <span className="w-14 shrink-0" />
+export function LevelBadge({ level }: { level: Level | null }) {
+  if (!level) return <span className="text-slate-400 text-center" aria-label="No level">—</span>
   return (
-    <span className={`inline-flex items-center justify-center badge-sm font-mono font-semibold w-14 shrink-0 ${LEVEL_BADGE[level]}`}>
+    <span className={`inline-flex items-center justify-center badge-sm font-mono font-semibold w-14 h-5 ${LEVEL_BADGE[level]}`}>
       {level}
     </span>
   )
@@ -102,8 +104,8 @@ function LevelBadge({ level }: { level: Level | null }) {
 function msgColor(level: Level | null): string {
   if (level === 'ERROR') return 'text-red-700'
   if (level === 'WARN') return 'text-amber-800'
-  if (level === 'TRACE') return 'text-gray-400'
-  return 'text-gray-800'
+  if (level === 'TRACE') return 'text-slate-500'
+  return 'text-spin-oxfordblue'
 }
 
 // ─── Search highlight ─────────────────────────────────────────────────────────
@@ -122,30 +124,6 @@ function HighlightText({ text, search }: { text: string; search: string }) {
           : part
       )}
     </>
-  )
-}
-
-// ─── Copy button ─────────────────────────────────────────────────────────────
-
-function CopyButton({ text, className = '' }: { text: string; className?: string }) {
-  const [copied, setCopied] = useState(false)
-  const copy = (e: React.MouseEvent) => {
-    e.stopPropagation()
-    navigator.clipboard.writeText(text).then(() => {
-      setCopied(true)
-      setTimeout(() => setCopied(false), 1500)
-    })
-  }
-  return (
-    <button
-      onClick={copy}
-      className={`inline-flex items-center justify-center rounded p-0.5 transition-colors ${
-        copied ? 'text-green-500' : 'text-gray-300 hover:text-gray-500'
-      } ${className}`}
-      title="Copy"
-    >
-      {copied ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
-    </button>
   )
 }
 
@@ -168,7 +146,7 @@ function extractInlineJSON(msg: string): { parsed: unknown; prefix: string } | n
   return null
 }
 
-function buildRenderGroups(lines: ParsedLine[]): RenderGroup[] {
+function buildRenderGroups(lines: ParsedLine[], gaps: Map<ParsedLine, number>): RenderGroup[] {
   const groups: RenderGroup[] = []
   let i = 0
   while (i < lines.length) {
@@ -184,8 +162,19 @@ function buildRenderGroups(lines: ParsedLine[]): RenderGroup[] {
       let accumulated = msg.slice(jsonAt)
       let depth = 1; let j = i + 1
       while (j < lines.length && depth > 0 && j - i < 500) {
+        // A row has one source and one trace link. Never merge output
+        // from concurrently running components, pipes or requests.
+        const raw = lines[j].raw
+        if (gaps.has(lines[j]) || raw.component !== line.raw.component || raw.stream !== line.raw.stream ||
+            raw.subStream !== line.raw.subStream || raw.traceId !== line.raw.traceId ||
+            raw.spanId !== line.raw.spanId) break
         const next = lines[j].message
-        for (const c of next) {
+        let quoted = false
+        for (let k = 0; k < next.length; k++) {
+          const c = next[k]
+          if (quoted && c === '\\') { k++; continue }
+          if (c === '"') quoted = !quoted
+          if (quoted) continue
           if (c === '{' || c === '[') depth++
           else if (c === '}' || c === ']') depth--
         }
@@ -232,466 +221,385 @@ function colorizeJSON(json: string): React.ReactNode {
   return <>{parts}</>
 }
 
-// ─── JsonBlock component ──────────────────────────────────────────────────────
+// ─── Shared rows ─────────────────────────────────────────────────────────────
 
-function JsonBlock({ group, compact, search }: { group: JsonGroup; compact?: boolean; search?: string }) {
-  const first = group.lines[0]
-  const pretty = JSON.stringify(group.parsed, null, 2)
-  const lineCount = pretty.split('\n').length
-  const [open, setOpen] = useState(lineCount <= 6)
-  const rowCls = first.level ? LEVEL_ROW[first.level] : ''
-  const displayLevel: Level | null = first.level ?? null
-  const effectiveRowCls = (displayLevel ? LEVEL_ROW[displayLevel] : '') || rowCls
+// Keep the header and every type of log record in the same grid. On narrow
+// screens metadata sits above the message, leaving it the full reading width.
+function columns(compact: boolean) {
+  return compact ? 'logs-grid logs-compact' : 'logs-grid'
+}
 
-  const sourceLabel = compact
-    ? ''
-    : (first.source ? first.source.split('::').pop()! : first.raw.stream)
-
+export function LogHeader({ compact }: { compact: boolean }) {
   return (
-    <div className={`group/row border-b border-gray-50 ${effectiveRowCls}`}>
-      <div
-        className="flex items-start px-4 py-px leading-5 hover:bg-gray-50/70 transition-colors cursor-pointer select-none"
-        onClick={() => setOpen(o => !o)}
+    <div className={`${columns(compact)} logs-columns font-sans`}>
+      <span>Level</span>
+      <span>Time</span>
+      {!compact && <span>Component</span>}
+      <span>Stream</span>
+      <span>Message</span>
+      <span className="sr-only">Actions</span>
+    </div>
+  )
+}
+
+function traceHref(target: '/traces' | '/app', traceId: string, spanId?: string) {
+  const params = new URLSearchParams({ trace: traceId })
+  if (spanId) params.set('span', spanId)
+  return target + '?' + params
+}
+
+// A disclosure on the last line can open entirely below the visible pane.
+// Scroll only the log viewport, keeping the trigger below its sticky header.
+function revealRow(button: HTMLButtonElement) {
+  requestAnimationFrame(() => {
+    const row = button.closest('.logs-row')
+    const pane = row?.closest('.logs-scroll')
+    if (!row || !pane) return
+    const bounds = pane.getBoundingClientRect()
+    const overflow = row.getBoundingClientRect().bottom - bounds.bottom
+    const available = button.getBoundingClientRect().top - bounds.top - 40
+    if (overflow > 0 && available > 0) pane.scrollTop += Math.min(available, overflow)
+  })
+}
+
+function JsonMessage({ group, pretty, search }: { group: JsonGroup; pretty: string; search: string }) {
+  const [open, setOpen] = useState(() => pretty.split('\n').length <= 6)
+  const keys = Object.keys(group.parsed as object)
+  const summary = Array.isArray(group.parsed) ? `[${group.parsed.length} items]`
+    : `{${keys.slice(0, 3).join(', ')}${keys.length > 3 ? ', …' : ''}}`
+  return (
+    <>
+      <button
+        type="button" aria-expanded={open} onClick={e => { if (!open) revealRow(e.currentTarget); setOpen(!open) }}
+        className="flex items-center gap-1.5 w-full text-left text-slate-600 hover:text-spin-oxfordblue"
       >
-        <span className="w-14 shrink-0 pt-px"><LevelBadge level={displayLevel} /></span>
-        {!compact && <span className="w-4 shrink-0" />}
-        <span className="w-24 shrink-0 text-gray-400 tabular-nums pt-px">{first.timestamp ?? ''}</span>
-        {!compact && (
-          <span className="w-36 shrink-0 text-gray-400 truncate pt-px">{sourceLabel}</span>
-        )}
-        <span className="flex-1 flex items-center gap-1.5 min-w-0">
-          {open ? <ChevronDown className="w-3 h-3 text-gray-400 shrink-0" /> : <ChevronRight className="w-3 h-3 text-gray-400 shrink-0" />}
-          <Braces className="w-3 h-3 text-blue-400 shrink-0" />
-          {group.prefix && <span className="text-gray-500 truncate mr-1"><HighlightText text={group.prefix} search={search ?? ''} /></span>}
-          {!open && (
-            <span className="text-gray-400 italic truncate">
-              {Array.isArray(group.parsed)
-                ? `[${(group.parsed as unknown[]).length} items]`
-                : `{${Object.keys(group.parsed as object).slice(0, 3).join(', ')}${Object.keys(group.parsed as object).length > 3 ? ', \u2026' : ''}}`
-              }
-            </span>
-          )}
-          <span className="ml-auto flex items-center gap-1.5 shrink-0">
-            {group.lines.length > 1 && (
-              <span className="text-gray-300 text-[10px] tabular-nums">{group.lines.length} lines</span>
-            )}
-            <CopyButton text={pretty} className="opacity-0 group-hover/row:opacity-100" />
-          </span>
-        </span>
-      </div>
+        {open ? <ChevronDown size={14} className="shrink-0" /> : <ChevronRight size={14} className="shrink-0" />}
+        <Braces size={14} className="shrink-0 text-sky-700" />
+        {group.prefix && <span className="truncate"><HighlightText text={group.prefix} search={search} /></span>}
+        <span className="truncate">{open ? 'JSON' : summary}</span>
+        {group.lines.length > 1 && <span className="text-slate-500 shrink-0">{group.lines.length} lines</span>}
+      </button>
       {open && (
-        <div className={`mb-1.5 mt-0.5 rounded-lg bg-gray-50 border border-gray-200 overflow-x-auto ${compact ? 'ml-[6.5rem]' : 'ml-[11.5rem]'} mr-4`}>
-          <div className="flex items-center justify-between px-3 pt-1.5">
-            <span className="text-[10px] text-gray-400 font-medium uppercase tracking-wider">JSON</span>
-            <CopyButton text={pretty} />
-          </div>
-          <pre className="px-3 py-1.5 text-xs leading-relaxed whitespace-pre font-mono">
-            {colorizeJSON(pretty)}
-          </pre>
-        </div>
+        <pre className="mt-1 mb-1.5 p-3 rounded-lg bg-slate-50 border border-slate-200 overflow-x-auto text-xs leading-relaxed font-mono">
+          {search ? <HighlightText text={pretty} search={search} /> : colorizeJSON(pretty)}
+        </pre>
       )}
-    </div>
+    </>
   )
 }
 
-// ─── Filter types ─────────────────────────────────────────────────────────────
-
-type LevelFilter  = 'ALL' | Level
-const LEVEL_OPTS: LevelFilter[] = ['ALL', 'ERROR', 'WARN', 'INFO', 'DEBUG', 'TRACE']
-
-// ─── Log row renderers ───────────────────────────────────────────────────────
-
-/** Full 5-column layout used in the Spin tab.
- *  Columns: level · timestamp · component · stream · message.
- *  The component column shows l.raw.component when the log was OTel-tagged
- *  (stream === 'component'). For raw stdout/stderr lines from `spin up`'s
- *  process pipes it's blank — Spin doesn't tag those lines with a component
- *  id on its own. The stream column always shows the origin (stdout / stderr
- *  / system / component) so the two columns together convey both "who" and
- *  "which pipe". */
-function SpinLogRow({ l, search }: { l: ParsedLine; search: string }) {
-  const rowCls = l.level ? LEVEL_ROW[l.level] : ''
-  const compId = l.raw.stream === 'component' ? l.raw.component ?? '' : ''
-  const compPal = compId ? componentTw(compId) : null
-  return (
-    <div className={`group/row flex items-start px-4 py-px border-b border-gray-50 leading-5 hover:bg-gray-50/70 transition-colors ${rowCls}`}>
-      <span className="w-14 shrink-0 pt-px">
-        <LevelBadge level={l.level} />
-      </span>
-      <span className="w-4 shrink-0" />
-      <span className="w-24 shrink-0 text-gray-400 tabular-nums pt-px">{l.timestamp ?? ''}</span>
-      <span className="w-28 shrink-0 truncate pt-px flex items-center gap-1.5" title={compId || '—'}>
-        {compId ? (
-          <>
-            <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${compPal!.dot}`} />
-            <span className={`font-mono truncate ${compPal!.text}`}>{compId}</span>
-          </>
-        ) : (
-          <span className="text-gray-300">—</span>
-        )}
-      </span>
-      <span
-        className="w-28 shrink-0 text-gray-400 truncate pt-px"
-        title={l.source ?? l.raw.stream}
-      >
-        {l.source
-          ? l.source.split('::').pop()
-          : l.raw.stream === 'component' ? (l.raw.subStream ?? 'stdout') : l.raw.stream}
-      </span>
-      <span className="flex-1 flex items-center gap-1 min-w-0">
-        <span className={`flex-1 break-all ${msgColor(l.level)}`}>
-          <HighlightText text={l.message} search={search} />
-        </span>
-        <CopyButton text={l.raw.line} className="opacity-0 group-hover/row:opacity-100 shrink-0" />
-      </span>
-    </div>
-  )
-}
-
-/** Compact layout used in component tabs. */
-function CompLogRow({ l, search }: { l: ParsedLine; search: string }) {
-  const displayLevel: Level | null = l.level ?? null
-  const rowCls = displayLevel ? LEVEL_ROW[displayLevel] : ''
-  return (
-    <div className={`group/row flex items-start px-4 py-px border-b border-gray-50 leading-5 hover:bg-gray-50/70 transition-colors ${rowCls}`}>
-      <span className="w-14 shrink-0 pt-px">
-        <LevelBadge level={displayLevel} />
-      </span>
-      <span className="w-24 shrink-0 text-gray-400 tabular-nums pt-px">{l.timestamp ?? ''}</span>
-      <span className="flex-1 flex items-center gap-1 min-w-0">
-        <span className={`flex-1 break-all ${msgColor(displayLevel)}`}>
-          <HighlightText text={l.message} search={search} />
-        </span>
-        <CopyButton text={l.raw.line} className="opacity-0 group-hover/row:opacity-100 shrink-0" />
-      </span>
-    </div>
-  )
-}
-
-// ─── Shared log body ──────────────────────────────────────────────────────────
-
-function LogBody({
-  groups, compact, search, containerRef, bottomRef, onScroll, empty,
-}: {
-  groups: RenderGroup[]
+export const LogRow = memo(function LogRow({ line, json, compact, search, color, match }: {
+  color?: string
+  line: ParsedLine
+  json?: JsonGroup
   compact: boolean
   search: string
-  containerRef: React.RefObject<HTMLDivElement>
-  bottomRef: React.RefObject<HTMLDivElement>
-  onScroll: () => void
-  empty: string
+  match: boolean
 }) {
+  const { raw, level, source, timestamp, message } = line
+  const component = raw.stream === 'component' ? raw.component : undefined
+  const stream = raw.stream === 'component' ? raw.subStream ?? 'stdout' : raw.stream
+  const [expanded, setExpanded] = useState(false)
+  const pretty = json ? JSON.stringify(json.parsed, null, 2) : ''
   return (
-    <div ref={containerRef} onScroll={onScroll} className="flex-1 overflow-y-auto font-mono text-xs">
-      {groups.length === 0 ? (
-        <div className="flex flex-col items-center justify-center h-48 text-gray-400 gap-2">
-          <Search className="w-8 h-8 opacity-25" />
-          <p>{empty}</p>
-        </div>
-      ) : groups.map((group, gi) => {
-        if (group.type === 'json') {
-          return <JsonBlock key={group.lines[0].id} group={group} compact={compact} search={search} />
-        }
-        const l = group.line
-        return compact
-          ? <CompLogRow key={gi} l={l} search={search} />
-          : <SpinLogRow key={gi} l={l} search={search} />
-      })}
-      <div ref={bottomRef} />
+    <div className={`${columns(compact)} logs-row group/row ${level ? LEVEL_ROW[level] : ''}`} data-expanded={expanded}>
+      {match && <span className="absolute inset-y-0 left-0 w-1 bg-sky-600"><span className="sr-only">Match</span></span>}
+      <LevelBadge level={level} />
+      <span className="tabular-nums whitespace-nowrap"
+        title={line.timeEstimated ? 'Time received in this browser. The log had no timestamp.' : undefined}>
+        {line.timeEstimated && '≈'}{timestamp ?? '—'}
+      </span>
+      {!compact && (
+        <span className="logs-component flex items-center gap-1.5 min-w-0" title={component}>
+          {component ? <>
+            <span className="w-1.5 h-1.5 shrink-0 rounded-full" style={{ backgroundColor: color ?? componentHex(component) }} />
+            <span className="truncate text-slate-700">{component}</span>
+          </> : <span className="text-slate-400">—</span>}
+        </span>
+      )}
+      <span className="logs-stream truncate" title={stream}>{stream}</span>
+      <div className={`logs-message min-w-0 whitespace-pre-wrap [overflow-wrap:anywhere] ${msgColor(level)}`}>
+        {source && (
+          <span className="text-slate-500 mr-2" title={source}>
+            <HighlightText text={source.split('::').pop()!} search={search} />
+          </span>
+        )}
+        {json
+          ? <JsonMessage group={json} pretty={pretty} search={search} />
+          : <HighlightText text={message} search={search} />}
+      </div>
+      <div className="logs-actions font-sans">
+        {raw.traceId && (
+          <Link className="logs-map" to={traceHref('/app', raw.traceId, raw.spanId)}
+            title="Show this trace on the map" aria-label="Show this trace on the map">
+            <Workflow size={14} />
+          </Link>
+        )}
+        <CopyButton text={json ? pretty : raw.line} label={json ? 'Copy JSON' : 'Copy log line'} />
+        {raw.traceId && (
+          <Link to={traceHref('/traces', raw.traceId, raw.spanId)}
+            className="inline-flex items-center gap-1 font-semibold text-teal-700 hover:underline" aria-label="Trace"
+            title={`Trace ${raw.traceId}${raw.spanId ? ' · Span ' + raw.spanId : ''}`}>
+            <Activity size={13} /> <span className="logs-trace-text">Trace</span>
+          </Link>
+        )}
+        <button type="button" aria-expanded={expanded}
+          onClick={e => { if (!expanded) revealRow(e.currentTarget); setExpanded(!expanded) }}
+          aria-label="Log details" title={expanded ? 'Hide log details' : 'Show log details'}>
+          <ChevronDown size={15} className={expanded ? 'rotate-180' : ''} />
+        </button>
+      </div>
+      {expanded && <LogDetails line={line} json={json} search={search} />}
+    </div>
+  )
+})
+
+function LogDetails({ line, json, search }: { line: ParsedLine; json?: JsonGroup; search: string }) {
+  const { raw, timestampMs, source, timeEstimated } = line
+  const output = json ? json.lines.map(l => l.raw.line).join('\n') : raw.line
+  const fields = [
+    [timeEstimated ? 'Received' : 'Timestamp', timestampMs !== null && Number.isFinite(timestampMs) && new Date(timestampMs).toISOString()],
+    ['Component', raw.component],
+    ['Source', source],
+    ['Trace ID', raw.traceId],
+    ['Span ID', raw.spanId],
+  ] as const
+  return (
+    <div className="logs-details font-sans">
+      <dl>
+        {fields.map(([name, value]) => value && (
+          <div key={name}>
+            <dt>{name}</dt>
+            <dd className="flex items-center gap-1">
+              <code><HighlightText text={value} search={search} /></code>
+              <CopyButton label={`Copy ${name.toLowerCase()}`} text={value} />
+            </dd>
+          </div>
+        ))}
+      </dl>
+      <div className="flex items-center gap-1 font-medium">
+        Raw output <CopyButton label="Copy raw output" text={output} />
+      </div>
+      <pre className="whitespace-pre-wrap"><HighlightText text={stripAnsi(output)} search={search} /></pre>
     </div>
   )
 }
-
-// ─── Main LogViewer ───────────────────────────────────────────────────────────
-
-type ActiveTab = 'spin' | string  // 'spin' or a component id
 
 export default function LogViewer() {
   const { rawLines, clear } = useLogStore()
-  const { app } = useAppStore()
-  const [searchParams, setSearchParams] = useSearchParams()
-  const navigate = useNavigate()
+  const { app, colors } = useAppStore()
+  const [params, setParams] = useSearchParams()
+  const activeTab = params.get('component') || ''
+  const fromMs = params.has('from') ? Number(params.get('from')) : null
+  const toMs = params.has('to') ? Number(params.get('to')) : null
+  const traceLabel = params.get('label')
+  const traceId = params.get('trace')
+  const spanId = params.get('span') || undefined
+  const scopedTime = fromMs !== null || toMs !== null
+  const compact = activeTab !== ''
+  const levelFilter = logLevel(params.get('level'))
+  const searchParam = params.get('search') ?? ''
+  const [search, setSearch] = useState(searchParam)
+  useEffect(() => setSearch(searchParam), [searchParam])
+  const [context, setContext] = useState(false)
+  const filtered = !!search || levelFilter !== 'ALL'
+  const showContext = filtered && context
+  const [pause, setPause] = useState<{ lines: ParsedLine[]; manual: boolean } | null>(null)
+  useEffect(() => setPause(null), [traceId, fromMs, toMs])
+  const containerRef = useRef<HTMLDivElement>(null)
 
-  // URL-driven time-range filter (from TraceViewer deep-link)
-  const fromMs     = searchParams.get('from')  ? Number(searchParams.get('from'))  : null
-  const toMs       = searchParams.get('to')    ? Number(searchParams.get('to'))    : null
-  const traceLabel = searchParams.get('label') ?? null
-
-  // Tab + filter state
-  const [activeTab, setActiveTabRaw]  = useState<ActiveTab>(searchParams.get('component') ?? 'spin')
-  const [levelFilter, setLevelFilter] = useState<LevelFilter>('ALL')
-  const [search, setSearch]           = useState(searchParams.get('search') ?? '')
-  const [autoScroll, setAutoScroll]   = useState(true)
-
-  const setActiveTab = useCallback((tab: ActiveTab) => {
-    setActiveTabRaw(tab)
-    setSearchParams(prev => {
-      const next = new URLSearchParams(prev)
-      if (tab === 'spin') next.delete('component')
-      else next.set('component', tab)
-      return next
-    }, { replace: true })
-  }, [setSearchParams])
-
-  useEffect(() => {
-    const comp = searchParams.get('component')
-    if (comp && comp !== activeTab) setActiveTabRaw(comp)
-  }, [searchParams])
-
-  const bottomRef    = useRef<HTMLDivElement>(null!)
-  const containerRef = useRef<HTMLDivElement>(null!)
-
-  // Parse all raw lines once, dropping empty lines
-  const allLines = useMemo(() => rawLines
-    .filter(r => r.line.trim() !== '')
-    .map(parseLogLine), [rawLines])
-
-  // Derive component ids: from app config first, then supplement with
-  // whatever component names appear in the log stream.
-  const appCompIds  = useMemo(() => app?.components.map(c => c.id) ?? [], [app])
-  const logCompIds  = useMemo(() => {
-    const seen = new Set<string>()
-    for (const l of allLines) {
-      if (l.raw.stream === 'component' && l.raw.component) seen.add(l.raw.component)
-    }
-    return [...seen]
-  }, [allLines])
-  const compIds = useMemo(() => {
-    const merged = [...appCompIds]
-    for (const id of logCompIds) {
-      if (!merged.includes(id)) merged.push(id)
-    }
-    return merged
-  }, [appCompIds, logCompIds])
-
-  // Helper filters
-  const levelOk = (l: ParsedLine) => {
-    if (levelFilter === 'ALL') return true
-    if (!l.level) return false
-    return LEVEL_ORDER[l.level] <= LEVEL_ORDER[levelFilter as Level]
-  }
-  const searchOk = (l: ParsedLine) => {
-    if (!search) return true
-    const q = search.toLowerCase()
-    return l.message.toLowerCase().includes(q) || !!(l.source?.toLowerCase().includes(q))
-  }
-  const timeOk = (l: ParsedLine) => {
-    if (fromMs === null && toMs === null) return true
-    if (l.timestampMs === null) return false
-    if (fromMs !== null && l.timestampMs < fromMs) return false
-    if (toMs   !== null && l.timestampMs > toMs)   return false
-    return true
+  function setFilter(key: 'level' | 'component', value: string) {
+    const next = new URLSearchParams(params)
+    if (value) next.set(key, value)
+    else next.delete(key)
+    setParams(next, { replace: true })
   }
 
-  // Lines for the Spin tab — an aggregated "all sources" view containing both
-  // Spin's own process output (system / build / startup) and OTel-structured
-  // component logs with proper per-component attribution. Dashboard launches
-  // Spin with --quiet so component stdout/stderr no longer shows up as
-  // untagged "stdout/stderr" lines on Spin's process pipes; component output
-  // arrives exclusively through OTel (stream === 'component'), carrying its
-  // component id.
-  const spinLines = useMemo(() => allLines.filter(l => {
-    if (!levelOk(l) || !searchOk(l) || !timeOk(l)) return false
-    return true
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }), [allLines, levelFilter, search, fromMs, toMs])
-
-  // Lines for the active component tab
-  const compLines = useMemo(() => {
-    if (activeTab === 'spin') return []
-    return allLines.filter(l => {
-      if (l.raw.stream !== 'component') return false
-      if (l.raw.component !== activeTab) return false
-      if (!levelOk(l) || !searchOk(l)) return false
-      return true
-    })
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [allLines, activeTab, levelFilter, search])
-
-  const activeLines  = activeTab === 'spin' ? spinLines : compLines
-  const renderGroups = useMemo(() => buildRenderGroups(activeLines), [activeLines])
-
-  // Auto-scroll
-  useEffect(() => {
-    if (autoScroll && !(fromMs && toMs)) {
-      bottomRef.current?.scrollIntoView({ behavior: 'instant' })
+  function updateSearch(value: string) {
+    setSearch(value)
+    if (!value && searchParam) {
+      const next = new URLSearchParams(params)
+      next.delete('search')
+      setParams(next, { replace: true })
     }
-  }, [renderGroups, autoScroll, fromMs, toMs])
+  }
 
-  const handleScroll = () => {
+  function clearScope() {
+    const next = new URLSearchParams(params)
+    for (const p of ['from', 'to', 'trace', 'span', 'label']) next.delete(p)
+    setParams(next, { replace: true })
+  }
+
+  function resetFilters() {
+    setSearch('')
+    setContext(false)
+    const next = new URLSearchParams(params)
+    next.delete('level')
+    next.delete('search')
+    setParams(next, { replace: true })
+  }
+
+  const live = useMemo(() => rawLines.filter(l => l.line.trim()).map(parseLogLine), [rawLines])
+  const snapshot = pause?.lines ?? live
+  const filter = useMemo(() => ({
+    component: activeTab, traceId, fromMs, toMs, level: levelFilter, query: search.toLowerCase(),
+  }), [activeTab, traceId, fromMs, toMs, levelFilter, search])
+  const { all: lines, visible, hits, gaps } = useMemo(() => filterLogs(snapshot, filter, showContext), [snapshot, filter, showContext])
+  const pending = pause ? countNewLogs(live, snapshot, filter) : 0
+  const { componentIds, badges, errors } = useMemo(() => {
+    const ids = new Set(app?.components?.map(c => c.id))
+    const counts = new Map<string, number>()
+    for (const { raw, level } of lines) {
+      const component = raw.stream === 'component' ? raw.component : undefined
+      if (component) ids.add(component)
+      if (level !== 'ERROR') continue
+      counts.set('', (counts.get('') ?? 0) + 1)
+      if (component) counts.set(component, (counts.get(component) ?? 0) + 1)
+    }
+    // A component link can arrive before the first matching log or manifest.
+    if (activeTab !== '') ids.add(activeTab)
+    const badges = Object.fromEntries([...counts].map(([id, count]) => [
+      id, <span key={id} className="badge-sm badge-red font-semibold" title={`${count} ${count === 1 ? 'error' : 'errors'}`}>{count}</span>,
+    ]))
+    return { componentIds: [...ids], badges, errors: counts.get(activeTab) ?? 0 }
+  }, [app, lines, activeTab])
+
+  // While paused, new arrivals only change the pending count.
+  const rows = useMemo(() => buildRenderGroups(visible, gaps).map(group => {
+    const line = group.type === 'json' ? group.lines[0] : group.line
+    const skipped = gaps.get(line)
+    return (
+      <Fragment key={line.id}>
+        {skipped && <div className="px-5 py-1 bg-slate-50 text-slate-500 font-sans">{skipped} {skipped === 1 ? 'line' : 'lines'} omitted</div>}
+        <LogRow line={line} color={colors.get(line.raw.component ?? '')} compact={compact} search={search}
+          match={group.type === 'json' ? group.lines.some(l => hits.has(l)) : hits.has(line)}
+          json={group.type === 'json' ? group : undefined} />
+      </Fragment>
+    )
+  }), [visible, gaps, hits, colors, compact, search])
+
+  // Follow the tail of the local scroll pane. The app shell must stay put.
+  useLayoutEffect(() => {
     const el = containerRef.current
-    if (!el) return
-    setAutoScroll(el.scrollHeight - el.scrollTop - el.clientHeight < 80)
+    if (el && !pause && !scopedTime) el.scrollTop = el.scrollHeight
+  }, [rows, pause, scopedTime])
+
+  function handleScroll() {
+    const el = containerRef.current
+    if (!el || scopedTime || pause?.manual) return
+    const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 12
+    if (!atBottom && !pause) setPause({ lines: snapshot, manual: false })
+    if (atBottom && pause) setPause(null)
   }
 
-  const totalErrors = useMemo(() =>
-    allLines.filter(l => l.level === 'ERROR').length
-  , [allLines])
-
-  const compErrors = (id: string) =>
-    allLines.filter(l => l.raw.stream === 'component' && l.raw.component === id && l.level === 'ERROR').length
-
-  const clearTimeFilter = () => navigate('/logs')
-
-  const isCompact = activeTab !== 'spin'
+  function lineSummary() {
+    if (showContext) return `${hits.size} ${hits.size === 1 ? 'match' : 'matches'} · ${visible.length - hits.size} nearby`
+    if (levelFilter !== 'ALL') return `${levelFilter}${levelFilter !== 'ERROR' ? ' and higher' : ' only'}`
+    if (filtered) return `${visible.length} ${visible.length === 1 ? 'match' : 'matches'}`
+    const last = visible[visible.length - 1]
+    if (last?.timestamp) return `Last line · ${last.timeEstimated ? '≈' : ''}${last.timestamp}`
+    return `${visible.length} ${visible.length === 1 ? 'line' : 'lines'}`
+  }
 
   return (
-    <div className="flex flex-col h-full overflow-hidden bg-white">
-
-      {/* ── Title row ───────────────────────────────────────────────────────── */}
-      <div className="page-header shrink-0">
-        <div className="flex items-center gap-3">
-          <h1 className="page-title">Logs</h1>
-          {totalErrors > 0 && (
-            <span className="badge badge-red">{totalErrors} error{totalErrors !== 1 ? 's' : ''}</span>
-          )}
-          <span className="text-xs text-gray-400">{allLines.length} lines</span>
-        </div>
-        <div className="flex items-center gap-2">
-          {/* Clear */}
-          <button className="btn-ghost btn-icon" onClick={clear} title="Clear log">
-            <Trash2 className="w-3.5 h-3.5" />
+    <div className="workspace">
+      <header className="workspace-header logs-header">
+        <PageTitle icon={ScrollText} tone="blue">Logs</PageTitle>
+        <span className="logs-count tabular-nums" aria-label="Visible log lines">
+          {visible.length}{visible.length !== lines.length && ` of ${lines.length}`}
+        </span>
+        {errors > 0 && <span className="badge-red logs-errors">{errors} {errors === 1 ? 'error' : 'errors'}</span>}
+        <SearchField label="Filter logs" className="logs-search" placeholder="Filter logs, sources, IDs…"
+          value={search} onChange={updateSearch} />
+        <div className="workspace-actions">
+          <button type="button" className="btn-secondary btn-icon hover:text-red-700"
+            onClick={() => { setPause(null); clear() }} title="Clear all logs" aria-label="Clear all logs" disabled={!live.length}>
+            <Trash2 size={15} />
           </button>
-          {/* Live / Pause toggle */}
-          {!fromMs && !toMs && (
-            <div className="tab-group">
-              <button
-                onClick={() => setAutoScroll(true)}
-                className={`tab ${autoScroll ? 'tab-active' : ''}`}
-                title="Live updates"
-              >
-                <span className="relative flex h-2 w-2">
-                  <span className={`absolute inline-flex h-full w-full rounded-full bg-green-400 ${autoScroll ? 'animate-ping opacity-75' : 'opacity-0'}`} />
-                  <span className="relative inline-flex rounded-full h-2 w-2 bg-green-500" />
-                </span>
-                Live
+          {!scopedTime && (
+            <LiveButton paused={!!pause} pending={pending} resumeLabel="Follow latest logs"
+              onToggle={() => setPause(pause ? null : { lines: snapshot, manual: true })} />
+          )}
+        </div>
+      </header>
+
+      <div className="workspace-card logs-pane">
+        {(traceId || scopedTime) && (
+          <div className="flex items-center flex-wrap gap-2 logs-scope text-xs shrink-0">
+            {traceId ? (
+              <>
+                <Link to={traceHref('/traces', traceId, spanId)} title={traceId} className="inline-flex gap-1.5 items-center font-medium text-teal-800 hover:underline">
+                  <Activity size={14} /> Trace <code>{traceId.slice(0, 8)}…</code>
+                </Link>
+                <Link to={traceHref('/app', traceId, spanId)} title="Show this trace on the map"
+                  className="inline-flex gap-1 items-center font-medium text-teal-800 hover:underline">
+                  <Workflow size={14} /> Map
+                </Link>
+              </>
+            ) : <Clock size={14} />}
+            {traceLabel && <strong className="truncate max-w-full">{traceLabel}</strong>}
+            {fromMs !== null && <span>From {fmtTime(fromMs)}</span>}
+            {toMs !== null && <span>To {fmtTime(toMs)}</span>}
+            {traceId && <span className="hidden lg:inline">Only logs with this trace ID are shown.</span>}
+            <button className="btn-secondary ml-auto text-xs h-7 px-2 shrink-0" onClick={clearScope}>
+              <X size={13} /> Clear filter
+            </button>
+          </div>
+        )}
+
+        <div className="logs-filters">
+          <ComponentTabs componentIds={componentIds} activeTab={activeTab} onTabChange={tab => setFilter('component', tab)}
+            allTab={{ label: 'All logs', value: '' }} badges={badges} />
+
+          <div className="logs-controls">
+            <span className="logs-level-label">Min. level</span>
+            <div className="tab-group logs-levels" role="group" aria-label="Minimum log level">
+              {LEVEL_OPTS.map(level => (
+                <button key={level} onClick={() => setFilter('level', level === 'ALL' ? '' : level)}
+                  aria-pressed={levelFilter === level}
+                  title={level === 'ALL' ? 'All levels and unclassified output' : level + ' and more severe levels'}
+                  className={`tab ${levelFilter === level ? 'tab-active' : ''}`}>
+                  {level === 'ALL' ? 'All' : level}
+                </button>
+              ))}
+            </div>
+            {filtered && (
+              <button type="button" aria-pressed={showContext} onClick={() => setContext(!context)}
+                title={`Include up to ${CONTEXT_LINES} lines before and after each match within the current scope`}
+                className="btn-secondary logs-context">
+                Context ±{CONTEXT_LINES}
               </button>
-              <button
-                onClick={() => setAutoScroll(false)}
-                className={`tab ${!autoScroll ? 'tab-active' : ''}`}
-                title="Pause live updates"
-              >
-                <Pause className="w-3.5 h-3.5" />
-                Paused
-              </button>
+            )}
+          </div>
+        </div>
+
+        <div ref={containerRef} onScroll={handleScroll} className="logs-scroll flex-1 overflow-y-auto font-mono text-xs">
+          <LogHeader compact={compact} />
+          {!rows.length && (
+            <div className="observability-empty font-sans">
+              {filtered ? <Search size={20} /> : <ScrollText size={20} />}
+              <p>{pause && pending ? 'Live updates are paused.'
+                : !snapshot.length ? 'Waiting for log output…'
+                : filtered ? 'No lines match these filters.'
+                : traceId ? 'No logs with this trace ID.'
+                : scopedTime ? 'No logs in this time range.'
+                : `No invocation logs yet for “${activeTab}”.`}</p>
+              {pause && pending > 0
+                ? <button className="btn-secondary" onClick={() => setPause(null)}>Show latest logs</button>
+                : filtered
+                  ? <button onClick={resetFilters} className="btn-secondary">Reset filters</button>
+                  : !snapshot.length && !pause && <span>Run the app or send a request to see output here.</span>}
             </div>
           )}
+          {rows}
+        </div>
+        <div className="logs-footer">
+          <span className="tabular-nums">{lineSummary()}</span>
+          {filtered && !!rows.length && <button className="font-semibold text-teal-700 hover:underline" onClick={resetFilters}>Reset filters</button>}
+          {pause && <button className="ml-auto font-semibold text-teal-700 hover:underline" onClick={() => setPause(null)}>Jump to live</button>}
+          {!pause && !scopedTime && !!rows.length && <span className="ml-auto logs-hint">Scroll up to pause</span>}
         </div>
       </div>
-
-      {/* ── Tab bar ─────────────────────────────────────────────────────────── */}
-      <div className="flex items-center gap-2 px-4 py-2 shrink-0 overflow-x-auto scrollbar-hide">
-        <div className="tab-group">
-          {/* Spin tab */}
-          <button
-            onClick={() => setActiveTab('spin')}
-            className={`tab ${activeTab === 'spin' ? 'tab-active' : ''}`}
-          >
-            <Settings2 className="w-3.5 h-3.5 shrink-0" />
-            Spin
-            {totalErrors > 0 && (
-              <span className="badge-sm badge-red font-semibold">{totalErrors}</span>
-            )}
-          </button>
-
-          {/* Component tabs */}
-          {compIds.map((id) => {
-            const pal  = componentTw(id)
-            const errs = compErrors(id)
-            const isActive = activeTab === id
-            return (
-              <button
-                key={id}
-                onClick={() => setActiveTab(id)}
-                className={`tab ${isActive ? 'tab-active' : ''}`}
-              >
-                <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${pal.dot}`} />
-                <Cpu className="w-3.5 h-3.5 shrink-0" />
-                <span className="font-mono">{id}</span>
-                {errs > 0 && (
-                  <span className="badge-sm badge-red font-semibold">{errs}</span>
-                )}
-              </button>
-            )
-          })}
-        </div>
-
-        {/* Spacer + filtered count */}
-        <div className="ml-auto flex items-center text-xs text-gray-400 tabular-nums whitespace-nowrap">
-          {activeLines.length} / {allLines.length}
-        </div>
-      </div>
-
-      {/* ── Secondary toolbar (filters) ─────────────────────────────────────── */}
-      <div className="flex items-center gap-3 px-4 py-2 border-b border-gray-100 bg-white shrink-0 flex-wrap">
-        {/* Level filter */}
-        <div className="tab-group">
-          {LEVEL_OPTS.map(l => (
-            <button
-              key={l}
-              onClick={() => setLevelFilter(l)}
-              className={`tab ${levelFilter === l ? 'tab-active' : ''}`}
-            >{l === 'ALL' ? 'All' : l}</button>
-          ))}
-        </div>
-
-        {/* Filter input — co-located with the level filter so it's clear the
-            search scope is "within the visible log list", not a global search. */}
-        <div className="relative ml-auto">
-          <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-gray-400" />
-          <input
-            className="input text-xs py-1 pl-8 h-7 w-64"
-            placeholder="Filter logs…"
-            value={search}
-            onChange={e => setSearch(e.target.value)}
-          />
-        </div>
-      </div>
-
-      {/* ── Time-range filter banner (Spin tab only) ─────────────────────────── */}
-      {activeTab === 'spin' && (fromMs !== null || toMs !== null) && (
-        <div className="flex items-center gap-2 px-4 py-2 bg-blue-50 border-b border-blue-200 text-xs text-blue-700 shrink-0">
-          <Clock className="w-3.5 h-3.5 shrink-0" />
-          <span>
-            Showing logs during trace
-            {traceLabel && <strong className="mx-1">{traceLabel}</strong>}
-            {fromMs && <span> from {fmtMs(fromMs)}</span>}
-            {toMs   && <span> to {fmtMs(toMs)}</span>}
-            {' '}&mdash; {spinLines.length} matching lines
-          </span>
-          <button
-            className="ml-auto flex items-center gap-1 text-blue-600 hover:text-blue-800 font-medium"
-            onClick={clearTimeFilter}
-          >
-            <X className="w-3 h-3" /> Clear filter
-          </button>
-        </div>
-      )}
-
-      {/* ── Column headers ───────────────────────────────────────────────────── */}
-      <div className="flex items-center px-4 py-1.5 bg-gray-50 border-b border-gray-200 text-xs font-semibold text-gray-500 uppercase tracking-wider shrink-0">
-        <span className="w-14 shrink-0">Level</span>
-        {!isCompact && <span className="w-4 shrink-0" />}
-        <span className="w-24 shrink-0">Time</span>
-        {!isCompact && <span className="w-36 shrink-0">Source</span>}
-        <span className="flex-1">Message</span>
-      </div>
-
-      {/* ── Log body ─────────────────────────────────────────────────────────── */}
-      <LogBody
-        groups={renderGroups}
-        compact={isCompact}
-        search={search}
-        containerRef={containerRef}
-        bottomRef={bottomRef}
-        onScroll={handleScroll}
-        empty={allLines.length === 0
-          ? 'Waiting for log output\u2026'
-          : activeTab !== 'spin' && allLines.filter(l => l.raw.stream === 'component' && l.raw.component === activeTab).length === 0
-            ? `No invocation logs yet for "${activeTab}" \u2014 trigger a request to see output here`
-            : 'No lines match your filter.'
-        }
-      />
     </div>
   )
 }

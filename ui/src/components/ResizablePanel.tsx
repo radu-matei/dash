@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
+import { useId, useRef, useState, type ReactNode } from 'react'
 
 interface Props {
   /** Unique key for persisting size in localStorage. */
@@ -48,66 +48,83 @@ export default function ResizablePanel({
   const [size, setSize] = useState(() => {
     try {
       const stored = localStorage.getItem(STORAGE_PREFIX + storageKey)
-      if (stored) return Math.max(minSize, Math.min(maxSize, Number(stored)))
+      if (stored && Number.isFinite(Number(stored))) return Math.max(minSize, Math.min(maxSize, Number(stored)))
     } catch { /* */ }
     return defaultSize
   })
 
-  const isDragging = useRef(false)
-  const dragStart = useRef(0)
-  const dragStartSize = useRef(0)
+  const panelId = useId()
+  const pane = useRef<HTMLDivElement>(null)
+  const drag = useRef<{ pointer: number; start: number; size: number; moved?: boolean }>()
+  const directionSign = side === 'left' ? 1 : -1
 
-  const onMouseDown = useCallback((e: React.MouseEvent) => {
-    isDragging.current = true
-    dragStart.current = isVertical ? e.clientY : e.clientX
-    dragStartSize.current = size
-    document.body.style.cursor = isVertical ? 'row-resize' : 'col-resize'
-    e.preventDefault()
-  }, [size, isVertical])
+  // A media query can constrain a stored width. Start at the visible edge
+  // so dragging back or pressing an arrow always moves it immediately.
+  function visibleSize() {
+    return (isVertical ? pane.current?.offsetHeight : pane.current?.offsetWidth) || size
+  }
 
-  useEffect(() => {
-    const onMove = (e: MouseEvent) => {
-      if (!isDragging.current) return
-      const pos = isVertical ? e.clientY : e.clientX
-      // For bottom panel: dragging up = larger panel (negative delta)
-      // For left panel: dragging right = larger panel (positive delta)
-      const delta = side === 'left'
-        ? pos - dragStart.current
-        : dragStart.current - pos
-      setSize(Math.max(minSize, Math.min(maxSize, dragStartSize.current + delta)))
+  function resize(value: number, save: boolean) {
+    const next = Math.max(minSize, Math.min(maxSize, Math.round(value)))
+    setSize(next)
+    if (save) {
+      try { localStorage.setItem(STORAGE_PREFIX + storageKey, String(next)) } catch { /* Storage is optional. */ }
     }
-    const onUp = () => {
-      if (!isDragging.current) return
-      isDragging.current = false
-      document.body.style.cursor = ''
-      try { localStorage.setItem(STORAGE_PREFIX + storageKey, String(size)) } catch { /* */ }
-    }
-    window.addEventListener('mousemove', onMove)
-    window.addEventListener('mouseup', onUp)
-    return () => {
-      window.removeEventListener('mousemove', onMove)
-      window.removeEventListener('mouseup', onUp)
-    }
-  }, [minSize, maxSize, side, storageKey, size, isVertical])
+  }
 
-  // ── Vertical (top/bottom) layout ──────────────────────────────────────────
+  const handle = (
+    <div role="separator" aria-controls={panelId} aria-label="Resize panel" tabIndex={0}
+      aria-orientation={isVertical ? 'horizontal' : 'vertical'}
+      aria-valuemin={minSize} aria-valuemax={maxSize} aria-valuenow={size}
+      aria-valuetext={size + ' pixels'}
+      title="Drag or use arrow keys to resize. Double-click or press Enter to reset."
+      className={`shrink-0 flex items-center justify-center group select-none touch-none transition-colors
+        focus-visible:outline focus-visible:outline-2 focus-visible:outline-teal-600 focus-visible:-outline-offset-2
+        hover:bg-teal-100 active:bg-teal-200
+        ${isVertical ? 'h-[7px] cursor-row-resize bg-white border-t border-slate-200' : 'w-1.5 cursor-col-resize bg-slate-100'}`}
+      onPointerDown={e => {
+        if (!e.isPrimary || e.button !== 0) return
+        e.currentTarget.setPointerCapture(e.pointerId)
+        drag.current = { pointer: e.pointerId, start: isVertical ? e.clientY : e.clientX, size: visibleSize() }
+      }}
+      onPointerMove={e => {
+        const d = drag.current
+        if (!d || d.pointer !== e.pointerId) return
+        const delta = (isVertical ? e.clientY : e.clientX) - d.start
+        if (!d.moved && !delta) return
+        d.moved = true
+        resize(d.size + directionSign * delta, false)
+      }}
+      onLostPointerCapture={e => {
+        const d = drag.current
+        if (!d || d.pointer !== e.pointerId) return
+        drag.current = undefined
+        if (d.moved) resize(visibleSize(), true)
+      }}
+      onDoubleClick={() => resize(defaultSize, true)}
+      onKeyDown={e => {
+        if (e.altKey || e.ctrlKey || e.metaKey) return
+        const step = directionSign * (e.shiftKey ? 40 : 10)
+        const next = e.key === 'Home' ? minSize : e.key === 'End' ? maxSize
+          : e.key === 'Enter' ? defaultSize
+          : e.key === (isVertical ? 'ArrowUp' : 'ArrowLeft') ? visibleSize() - step
+          : e.key === (isVertical ? 'ArrowDown' : 'ArrowRight') ? visibleSize() + step : null
+        if (next === null) return
+        e.preventDefault()
+        resize(next, true)
+      }}>
+      <div className={`rounded-full bg-slate-300 group-hover:bg-teal-700 ${isVertical ? 'w-10 h-[3px]' : 'h-10 w-0.5'}`} />
+    </div>
+  )
+
+  const panelDiv = (
+    <div id={panelId} ref={pane} className="shrink-0 flex flex-col overflow-hidden bg-white"
+      style={isVertical ? { height: size } : { width: size }}>
+      {panel}
+    </div>
+  )
 
   if (isVertical) {
-    const handle = (
-      <div
-        className="h-[7px] shrink-0 cursor-row-resize bg-white border-t border-gray-200 hover:bg-spin-oxfordblue/5 active:bg-spin-oxfordblue/10 transition-colors duration-150 flex items-center justify-center group"
-        onMouseDown={onMouseDown}
-      >
-        <div className="w-10 h-[3px] rounded-full bg-gray-300 group-hover:bg-spin-oxfordblue/40 transition-colors duration-150" />
-      </div>
-    )
-
-    const panelDiv = (
-      <div className="shrink-0 flex flex-col overflow-hidden bg-white" style={{ height: size }}>
-        {panel}
-      </div>
-    )
-
     return (
       <div className="flex-1 flex flex-col overflow-hidden">
         <div className="flex-1 flex flex-col overflow-hidden min-h-0">{children}</div>
@@ -116,23 +133,6 @@ export default function ResizablePanel({
       </div>
     )
   }
-
-  // ── Horizontal (left/right) layout ────────────────────────────────────────
-
-  const handle = (
-    <div
-      className="w-1.5 shrink-0 cursor-col-resize bg-gray-200 hover:bg-spin-oxfordblue/20 active:bg-spin-oxfordblue/30 transition-colors duration-150 flex items-center justify-center group"
-      onMouseDown={onMouseDown}
-    >
-      <div className="h-10 w-0.5 rounded-full bg-gray-300 group-hover:bg-spin-oxfordblue/40 transition-colors duration-150" />
-    </div>
-  )
-
-  const panelDiv = (
-    <div className="shrink-0 flex flex-col overflow-hidden bg-white" style={{ width: size }}>
-      {panel}
-    </div>
-  )
 
   return (
     <div className="flex-1 flex overflow-hidden">

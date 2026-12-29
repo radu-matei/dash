@@ -1,37 +1,51 @@
-import { AlertCircle } from 'lucide-react'
+import { useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react'
+import { Link } from 'react-router-dom'
+import { AlertCircle, ChevronLeft, ChevronRight, Workflow } from 'lucide-react'
 import type { TraceGroup } from './types'
 import { fmtTime, fmtDuration } from './traceUtils'
 
-function SpanDots({ trace, colorMap }: { trace: TraceGroup; colorMap: Map<string, string> }) {
-  const comps = Array.from(new Set(trace.spans.map(s => s.component).filter(Boolean)))
+function DurationBar({ trace, maxDuration }: { trace: TraceGroup; maxDuration: number }) {
   return (
-    <div className="flex items-center gap-1.5">
-      {comps.slice(0, 5).map(c => (
-        <div key={c} className="w-2 h-2 rounded-full" style={{ backgroundColor: colorMap.get(c!) }} title={c!} />
-      ))}
-      {comps.length > 5 && <span className="text-xs text-gray-400">+{comps.length - 5}</span>}
-      <span className="text-xs text-gray-500 ml-0.5">{trace.spanCount}</span>
-    </div>
-  )
-}
-
-function DurationBar({ durationMs, maxDurationMs }: { durationMs: number; maxDurationMs: number }) {
-  const pct = maxDurationMs > 0 ? (durationMs / maxDurationMs) * 100 : 100
-  return (
-    <div className="flex items-center gap-2 pr-4">
-      <span className="text-xs font-mono text-gray-700 w-14 text-right shrink-0">{fmtDuration(durationMs)}</span>
-      <div className="flex-1 h-1.5 bg-gray-100 rounded-full overflow-hidden">
-        <div className="h-full rounded-full bg-blue-500" style={{ width: `${Math.max(pct, 1.5)}%` }} />
+    <div className="flex items-center justify-end gap-3">
+      <span className="font-mono text-[var(--ink)] tabular-nums text-right w-[8ch]">{fmtDuration(trace.durationMs)}</span>
+      <div className="trace-track">
+        <div
+          className={`h-full rounded-full ${trace.hasErrors ? 'bg-red-500' : 'bg-[#4581c9]'}`}
+          style={{ width: `${Math.max(trace.durationMs / maxDuration * 100, 2)}%` }}
+        />
       </div>
     </div>
   )
 }
 
+function Components({ trace, colorMap, compFilter }: {
+  trace: TraceGroup
+  colorMap: Map<string, string>
+  compFilter: string
+}) {
+  const others = trace.components.size - 1
+  return (
+    <div className="flex items-center gap-1.5 overflow-hidden text-[var(--muted)]" title={[...trace.components].join(', ')}>
+      {trace.component && <>
+        <span className="h-2 w-2 shrink-0 rounded-full bg-slate-400" style={{ backgroundColor: colorMap.get(trace.component) }} />
+        <span className="font-mono truncate">
+          {compFilter !== '' && trace.component !== compFilter && 'via '}{trace.component}
+        </span>
+        {others > 0 && <span className="text-[var(--muted)]">+{others}</span>}
+      </>}
+    </div>
+  )
+}
+
+// Keep the DOM bounded under load. Filters and sorting still operate on all traces.
+const PAGE_SIZE = 300
+
 export default function TraceList({
-  traces, selected, colorMap, compFilter, maxDuration,
+  traces, calls, selected, colorMap, compFilter, maxDuration,
   onSelect, compareSelection,
 }: {
   traces: TraceGroup[]
+  calls: Map<string, number>
   selected: string | null
   colorMap: Map<string, string>
   compFilter: string
@@ -39,81 +53,162 @@ export default function TraceList({
   onSelect: (traceId: string | null) => void
   compareSelection?: [string, string] | null
 }) {
-  return (
-    <table className="w-full text-xs border-collapse">
-      <thead className="sticky top-0 bg-gray-50/95 z-10 border-b border-gray-200">
-        <tr className="text-xs font-semibold text-gray-500 uppercase tracking-wider">
-          <th className="text-left px-4 py-2.5 w-28">Timestamp</th>
-          <th className="text-left px-4 py-2.5">Name</th>
-          <th className="text-left px-4 py-2.5 w-32">Spans</th>
-          <th className="text-left px-4 py-2.5 w-52">Duration</th>
+  const help = useId()
+  const [cursor, setCursor] = useState('')
+  const viewport = useRef<HTMLDivElement>(null)
+  const header = useRef<HTMLTableSectionElement>(null)
+  const activeRow = useRef<HTMLTableRowElement>(null)
+  const target = compareSelection?.[1] || compareSelection?.[0] || selected
+  const index = target ? traces.findIndex(t => t.traceId === target) : -1
+  const focus = index >= 0 ? target : null
+  const [page, setPage] = useState(0)
+  const last = Math.max(0, Math.ceil(traces.length / PAGE_SIZE) - 1)
+  const start = page * PAGE_SIZE
+  const end = Math.min(start + PAGE_SIZE, traces.length)
+
+  const pageRows = traces.slice(start, end)
+  const current = pageRows.some(t => t.traceId === cursor) ? cursor
+    : index >= start && index < end ? focus : pageRows[0]?.traceId
+
+  function navigate(e: KeyboardEvent<HTMLButtonElement>, i: number) {
+    if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return
+    const next = e.key === 'ArrowDown' ? i + 1 : e.key === 'ArrowUp' ? i - 1
+      : e.key === 'Home' ? 0 : e.key === 'End' ? pageRows.length - 1 : null
+    if (next === null) return
+    e.preventDefault()
+    if (!pageRows[next] || next === i) return
+    const row = e.currentTarget.closest('tbody')?.rows[next]
+    row?.querySelector('button')?.focus()
+    if (selected) onSelect(pageRows[next].traceId)
+  }
+
+  // Follow a new selection or a late deep link once. A live poll can
+  // change its index without taking the user away from their current page.
+  useLayoutEffect(() => {
+    if (focus) setPage(Math.floor(index / PAGE_SIZE))
+  }, [focus])
+  useLayoutEffect(() => {
+    if (page > last) setPage(last)
+  }, [page, last])
+  useLayoutEffect(() => {
+    if (viewport.current) viewport.current.scrollTop = 0
+  }, [page])
+  useLayoutEffect(() => {
+    const pane = viewport.current
+    const row = activeRow.current
+    if (!pane || !row || !pane.clientHeight) return
+    const height = header.current?.offsetHeight ?? 0
+    const top = pane.getBoundingClientRect().top + height
+    const available = pane.clientHeight - height
+    const rect = row.getBoundingClientRect()
+    if (rect.top < top || rect.bottom > top + available) {
+      pane.scrollTop += rect.top - top - Math.max(0, (available - rect.height) / 2)
+    }
+  }, [page, focus])
+
+  const table = (
+    <table aria-label="Traces" aria-describedby={help} className="trace-table w-full text-xs text-left table-fixed border-collapse">
+      <thead ref={header} className="trace-table-head">
+        <tr>
+          <th scope="col" className="trace-started">Started</th>
+          <th scope="col" className="trace-operation">Root operation</th>
+          <th scope="col" className="trace-components">Components</th>
+          <th scope="col" className="trace-calls" title="Component calls in this trace, including internal calls">Calls</th>
+          <th scope="col" className="trace-spans">Spans</th>
+          <th scope="col" className="trace-elapsed">Elapsed</th>
         </tr>
       </thead>
       <tbody>
-        {traces.map(t => {
-          const isCompareA = compareSelection?.[0] === t.traceId
-          const isCompareB = compareSelection?.[1] === t.traceId
-          const isCompared = isCompareA || isCompareB
+        {pageRows.map((t, i) => {
+          const comparison = compareSelection?.[0] === t.traceId ? 'A' : compareSelection?.[1] === t.traceId ? 'B' : null
+          const active = selected === t.traceId
+          const time = (
+            <span className="text-[var(--muted)] font-mono tabular-nums" title={t.timeEstimated ? 'Approximate arrival time. The span had no start time.' : t.spans[0].startTime}>
+              {t.timeEstimated && '≈'}{fmtTime(t.startMs)}
+            </span>
+          )
+          const components = <Components trace={t} colorMap={colorMap} compFilter={compFilter} />
+          const count = calls.get(t.traceId) ?? 0
+          const label = count === 1 ? 'call' : 'calls'
+          const callLink = count > 0 && <Link className="trace-call-link"
+            to={'/app?' + new URLSearchParams({ trace: t.traceId })}
+            onClick={e => e.stopPropagation()} tabIndex={t.traceId === current ? 0 : -1}
+            title={`Show ${count} component ${label} on the traffic map`}
+            aria-label={`Show ${count} component ${label} on the map for trace ${t.traceId.slice(0, 8)}`}>
+            <Workflow size={13} />{count}<span> {label}</span>
+          </Link>
           return (
-          <tr
-            key={t.traceId}
-            onClick={() => onSelect(t.traceId === selected ? null : t.traceId)}
-            className={`border-b border-gray-100 cursor-pointer transition-colors group ${
-              isCompared
-                ? 'bg-purple-50 border-l-2 border-l-purple-500'
-                : t.traceId === selected
-                ? 'bg-blue-50 border-l-2 border-l-blue-500'
-                : t.hasErrors ? 'bg-red-50/30 hover:bg-red-50/60' : 'hover:bg-gray-50'
-            }`}
-          >
-            <td className="px-4 py-2.5 font-mono text-gray-500 tabular-nums">
-              <div className="flex items-center gap-1.5">
-                {isCompareA && <span className="badge badge-purple badge-sm rounded-full">A</span>}
-                {isCompareB && <span className="badge badge-purple badge-sm rounded-full">B</span>}
-                {fmtTime(t.startMs)}
-              </div>
-            </td>
-            <td className="px-4 py-2.5">
-              <div className="flex items-center gap-2 flex-wrap min-w-0">
-                {t.hasErrors && <AlertCircle className="w-3.5 h-3.5 text-red-500 shrink-0" />}
-                {t.httpMethod && (
-                  <span className="badge badge-gray badge-sm rounded-full font-mono">{t.httpMethod}</span>
-                )}
-                {t.httpPath ? (
-                  <span
-                    className="font-mono text-gray-900 truncate max-w-[32ch]"
-                    title={t.httpPath}
-                  >{t.httpPath}</span>
-                ) : (
-                  <span className="font-semibold text-gray-900">{t.rootName}</span>
-                )}
-                {t.component && (() => {
-                  const color = colorMap.get(t.component) ?? '#9ca3af'
-                  const isDownstream = compFilter !== 'all' && t.component !== compFilter
-                  return (
-                    <span
-                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-xs font-mono border"
-                      style={{ borderColor: color, color, backgroundColor: `${color}18` }}
-                    >
-                      <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: color }} />
-                      {isDownstream ? <>via {t.component}</> : t.component}
-                    </span>
-                  )
-                })()}
-                {t.httpStatus && (
-                  <span className={`badge badge-sm rounded-full font-mono ${
-                    Number(t.httpStatus) >= 500 ? 'badge-red' :
-                    Number(t.httpStatus) >= 400 ? 'badge-amber' :
-                    'badge-gray'
-                  }`}>{t.httpStatus}</span>
-                )}
-              </div>
-            </td>
-            <td className="px-4 py-2.5"><SpanDots trace={t} colorMap={colorMap} /></td>
-            <td className="py-2.5"><DurationBar durationMs={t.durationMs} maxDurationMs={maxDuration} /></td>
-          </tr>
-        )})}
+            <tr
+              key={t.traceId}
+              ref={t.traceId === focus ? activeRow : undefined}
+              onClick={e => {
+                const range = window.getSelection()
+                if (range && !range.isCollapsed && e.currentTarget.contains(range.anchorNode)) return
+                e.currentTarget.querySelector('button')?.focus({ preventScroll: true })
+                onSelect(active ? null : t.traceId)
+              }}
+              className="trace-row"
+              data-error={t.hasErrors}
+              data-selected={active || !!comparison}
+            >
+              <td className="trace-started">{time}</td>
+              <td className="trace-operation">
+                <button
+                  className="flex items-center gap-2 w-full min-w-0 text-left"
+                  title={t.httpPath ?? t.rootName}
+                  tabIndex={t.traceId === current ? 0 : -1}
+                  onFocus={() => setCursor(t.traceId)}
+                  onKeyDown={e => navigate(e, i)}
+                  aria-pressed={active || !!comparison}
+                >
+                  {comparison && <span className="trace-letter">{comparison}</span>}
+                  {t.hasErrors && <AlertCircle aria-label="Trace has errors" className="w-4 h-4 text-red-600 shrink-0" />}
+                  {t.httpMethod && <span className="font-mono font-semibold text-[var(--muted)]">{t.httpMethod}</span>}
+                  <span className="truncate font-mono font-medium text-[var(--ink)]">
+                    {t.httpPath || t.rootName}
+                  </span>
+                  {t.httpStatus && (
+                    <span className={`px-1.5 py-0.5 rounded-md font-mono font-medium text-[11px] ${
+                      Number(t.httpStatus) >= 500 ? 'bg-red-100 text-red-800' :
+                      Number(t.httpStatus) >= 400 ? 'bg-amber-100 text-amber-800' :
+                      'bg-emerald-50 text-emerald-800'
+                    }`}>{t.httpStatus}</span>
+                  )}
+                  {t.incomplete && <span className="badge-amber badge-sm" title="No root span received">Incomplete</span>}
+                  {t.clientRoot && <span className="badge-gray badge-sm" title="Client operation without a recorded caller">Client</span>}
+                </button>
+                <div className="trace-secondary">
+                  <span className="trace-time-inline">{time}</span>
+                  <div className="trace-component-line max-w-full">{components}</div>
+                  {callLink}
+                  <span className="text-[var(--muted)]">{t.spanCount} {t.spanCount === 1 ? 'span' : 'spans'}</span>
+                </div>
+              </td>
+              <td className="trace-components">{components}</td>
+              <td className="trace-calls">{callLink || '—'}</td>
+              <td className="trace-spans font-mono text-[var(--muted)]">{t.spanCount}</td>
+              <td className="trace-elapsed"><DurationBar trace={t} maxDuration={maxDuration} /></td>
+            </tr>
+          )
+        })}
       </tbody>
     </table>
   )
+  return <>
+    <p id={help} className="sr-only">Use the up and down arrows to move between traces on this page. Press Enter to inspect a trace and Escape to close it.</p>
+    {last > 0 && (
+      <nav aria-label="Trace pages" className="flex items-center px-4 py-1 gap-1 border-b border-slate-200 text-xs text-[var(--muted)]">
+        <span className="tabular-nums mr-auto">{start + 1}–{end} of {traces.length} traces</span>
+        <button className="btn-secondary btn-icon h-7" disabled={!page}
+          aria-label="Previous page" title="Previous page" onClick={() => setPage(page - 1)}>
+          <ChevronLeft size={14} />
+        </button>
+        <button className="btn-secondary btn-icon h-7" disabled={page === last}
+          aria-label="Next page" title="Next page" onClick={() => setPage(page + 1)}>
+          <ChevronRight size={14} />
+        </button>
+      </nav>
+    )}
+    <div ref={viewport} className="overflow-y-auto min-h-0">{table}</div>
+  </>
 }

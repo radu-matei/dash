@@ -26,3 +26,8 @@ target/
 .superpowers/
 superpowers/
 .claude/
+
+# Local Spin example runs
+/examples/**/.spin/
+/examples/**/.dash_manifest.toml
+/examples/**/.dash_kv_explorer.wasm

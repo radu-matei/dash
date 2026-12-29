@@ -1,0 +1,67 @@
+spin_manifest_version = 2
+
+[application]
+name = "orders"
+description = "Café orders with live quotes, volume discounts, a SQLite ledger and KV receipts."
+targets = ["spin-up@3.6", "containerd-shim-spin@0.28.0", "akamai-functions"]
+
+[variables]
+shop_name = { default = "Spin Café" }
+
+[[trigger.http]]
+route = "/..."
+component = "api"
+
+[component.api]
+source = "target/wasm32-wasip2/release/api.wasm"
+allowed_outbound_hosts = ["http://inventory.spin.internal"]
+key_value_stores = ["default"]
+[component.api.variables]
+shop_name = "{{ shop_name }}"
+[component.api.build]
+command = "cargo build --locked --target wasm32-wasip2 --release -p api"
+watch = ["src/**/*.rs", "Cargo.toml"]
+
+[[trigger.http]]
+route = { private = true }
+component = "inventory"
+
+[component.inventory]
+source = "target/wasm32-wasip2/release/inventory.wasm"
+allowed_outbound_hosts = ["http://quotes.spin.internal"]
+sqlite_databases = ["default"]
+targets = [{ path = "cafe-host.toml" }]
+[component.inventory.dependencies]
+"shop:cart/pricing" = { component = "discount" }
+[component.inventory.build]
+command = "cargo build --locked --target wasm32-wasip2 --release -p inventory"
+watch = ["inventory/src/**/*.rs", "inventory/Cargo.toml", "../composition/wit/*.wit"]
+
+[component.discount]
+source = "target/wasm32-wasip2/release/pricing.wasm"
+[component.discount.build]
+command = "cargo build --manifest-path ../composition/Cargo.toml --locked --target wasm32-wasip2 --release --target-dir target -p pricing"
+watch = ["../composition/pricing/src/**/*.rs", "../composition/wit/*.wit"]
+
+# Both WASI P3 handlers come from the reuse example.
+[[trigger.http]]
+route = { private = true }
+component = "quotes"
+
+[component.quotes]
+source = "target/wasm32-wasip2/release/quotes.wasm"
+allowed_outbound_hosts = ["http://pricing.spin.internal"]
+key_value_stores = ["default"]
+targets = [{ path = "cafe-host.toml" }]
+[component.quotes.build]
+command = "cargo build --manifest-path ../reuse/Cargo.toml --locked --target wasm32-wasip2 --release --target-dir target"
+watch = ["../reuse/src/**/*.rs", "../reuse/Cargo.toml"]
+
+[[trigger.http]]
+route = { private = true }
+component = "pricing"
+
+[component.pricing]
+source = "target/wasm32-wasip2/release/quotes.wasm"
+key_value_stores = ["default"]
+targets = [{ path = "cafe-host.toml" }]

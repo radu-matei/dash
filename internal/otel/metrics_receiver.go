@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -18,6 +19,7 @@ import (
 type MetricPoint struct {
 	Timestamp time.Time         `json:"timestamp"`
 	Value     float64           `json:"value"`
+	Count     *uint64           `json:"count,omitempty"` // Observations behind a histogram mean, including zero.
 	Attrs     map[string]string `json:"attrs,omitempty"`
 }
 
@@ -194,15 +196,7 @@ func (r *MetricsReceiver) ingest(m *metricspb.Metric) {
 		var totalSum float64
 		var totalCount uint64
 		for _, dp := range d.Histogram.DataPoints {
-			avg := 0.0
-			if dp.Sum != nil && dp.Count > 0 {
-				avg = *dp.Sum / float64(dp.Count)
-			}
-			s.Points = append(s.Points, MetricPoint{
-				Timestamp: nanoToTime(dp.TimeUnixNano),
-				Value:     avg,
-				Attrs:     attrsMap(dp.Attributes),
-			})
+			s.Points = append(s.Points, histogramPoint(dp.TimeUnixNano, dp.Count, dp.Sum, dp.Attributes))
 			if len(dp.ExplicitBounds) > 0 {
 				if bounds == nil {
 					bounds = dp.ExplicitBounds
@@ -231,20 +225,48 @@ func (r *MetricsReceiver) ingest(m *metricspb.Metric) {
 	case *metricspb.Metric_ExponentialHistogram:
 		s.Kind = "histogram"
 		for _, dp := range d.ExponentialHistogram.DataPoints {
-			avg := 0.0
-			if dp.Sum != nil && dp.Count > 0 {
-				avg = *dp.Sum / float64(dp.Count)
-			}
-			s.Points = append(s.Points, MetricPoint{
-				Timestamp: nanoToTime(dp.TimeUnixNano),
-				Value:     avg,
-				Attrs:     attrsMap(dp.Attributes),
-			})
+			s.Points = append(s.Points, histogramPoint(dp.TimeUnixNano, dp.Count, dp.Sum, dp.Attributes))
 		}
 	}
 
-	if len(s.Points) > r.maxPts {
-		s.Points = s.Points[len(s.Points)-r.maxPts:]
+	s.Points = retainMetricPoints(s.Points, r.maxPts)
+}
+
+// Spin reports one point per attribute set at the same timestamp. Keeping
+// only part of an export would create a spurious dip in grouped totals.
+func retainMetricPoints(points []MetricPoint, limit int) []MetricPoint {
+	if limit <= 0 {
+		return nil
+	}
+	if len(points) <= limit {
+		return points
+	}
+	// Exporters can send older timestamps after newer ones.
+	slices.SortStableFunc(points, func(a, b MetricPoint) int {
+		return a.Timestamp.Compare(b.Timestamp)
+	})
+	start := len(points) - limit
+	for start < len(points) && points[start].Timestamp.Equal(points[start-1].Timestamp) {
+		start++
+	}
+	if start == len(points) {
+		// Even the latest export alone exceeds the hard limit.
+		start = len(points) - limit
+	}
+	clear(points[:start])
+	return points[start:]
+}
+
+func histogramPoint(timestamp, count uint64, sum *float64, attrs []*commonpb.KeyValue) MetricPoint {
+	avg := 0.0
+	if sum != nil && count > 0 {
+		avg = *sum / float64(count)
+	}
+	return MetricPoint{
+		Timestamp: nanoToTime(timestamp),
+		Value:     avg,
+		Count:     &count,
+		Attrs:     attrsMap(attrs),
 	}
 }
 
