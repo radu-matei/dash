@@ -1,7 +1,7 @@
 import { dependencyInfo } from './dependencies'
 import type { ServiceKind } from './trafficServices'
 import type { OverviewVariable, AppInfo, ComponentInfo, Span } from '../../api/client'
-import { EXEC_WASM_PREFIX, appHandler, handlerRequest, isHttpClientSpan, isHttpServerSpan, spanFailed, startDeltaMs } from '../traces/traceUtils'
+import { isGuestSpan, isHandlerSpan, appHandler, handlerRequest, isHttpClientSpan, isHttpServerSpan, spanFailed, startDeltaMs } from '../traces/traceUtils'
 
 // Never interpolate a secret into a label, tooltip or accessible name.
 export function variableValue(variable: OverviewVariable) {
@@ -116,6 +116,7 @@ export interface MapNode {
   detail: string
   selection: Selection | { kind: 'dependency'; componentId: string } | { kind: 'activity'; service: ServiceKind }
   hostRefs?: string[]
+  hostRows?: number
 }
 
 export interface Connection { from: string; to: string; imports?: string[] }
@@ -298,7 +299,8 @@ export function invocations(spans: Span[], app: AppInfo): Invocation[] {
     let chained = false
     for (let p = parent(s); p && !visited.has(p.spanId); p = parent(p)) {
       visited.add(p.spanId)
-      if (p.name.startsWith(EXEC_WASM_PREFIX)) {
+      if (isGuestSpan(p)) continue
+      if (isHandlerSpan(p)) {
         const caller = appHandler(p, ids)
         if (caller) {
           source = componentNode(caller)

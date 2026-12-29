@@ -3,11 +3,16 @@ package otel
 import (
 	"bytes"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
+	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
 	tracepb "go.opentelemetry.io/proto/otlp/trace/v1"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
@@ -346,6 +351,108 @@ func TestSpanKindAndParentSurviveBothEncodings(t *testing.T) {
 			spans[2].Kind != "internal" || spans[2].TraceID != spans[1].TraceID || spans[2].ParentID != spans[1].SpanID ||
 			spans[0].TraceID == spans[1].TraceID {
 			t.Fatalf("lost span roles or linked separate requests: %+v", spans)
+		}
+	}
+}
+
+func TestScopeName(t *testing.T) {
+	for _, name := range []string{"", "spin", "app::http_client", "@org/guest-otel", "github.com/team/lib/v2", strings.Repeat("x", 128)} {
+		if got := scopeName(name); got != name {
+			t.Errorf("scopeName(%q) = %q", name, got)
+		}
+	}
+	for _, name := range []string{"spin ", "spin\n", "https://private", "/tmp/file", "../file", "user@example.com", "query?key=private", "run(private)", strings.Repeat("x", 129)} {
+		if got := scopeName(name); got != "other" {
+			t.Errorf("unsafe scope %q became %q", name, got)
+		}
+	}
+}
+
+func TestGuestSpanBetweenHandlerAndHostCall(t *testing.T) {
+	// Scope groups are exported independently of the span parent hierarchy.
+	const handler, guest, call = "0000000000000001", "0000000000000002", "0000000000000003"
+	const eventTime = 1775000000123456789
+	span := func(id, parent, name string) *tracepb.Span {
+		return &tracepb.Span{
+			TraceId: mustHex(t, traceA), SpanId: mustHex(t, id), ParentSpanId: mustHex(t, parent), Name: name,
+		}
+	}
+	ok := &commonpb.KeyValue{Key: "ok", Value: &commonpb.AnyValue{Value: &commonpb.AnyValue_BoolValue{BoolValue: true}}}
+	child := span(guest, handler, "validate")
+	child.Events = []*tracepb.Span_Event{{TimeUnixNano: eventTime, Name: "checked", Attributes: []*commonpb.KeyValue{ok}}}
+	payload := protoPayload(t, &tracepb.ResourceSpans{ScopeSpans: []*tracepb.ScopeSpans{
+		{
+			Scope: &commonpb.InstrumentationScope{Name: "spin"},
+			Spans: []*tracepb.Span{span(handler, "", "execute_wasm_component api"), span(call, guest, "spin_variables.get")},
+		},
+		{
+			Scope: &commonpb.InstrumentationScope{Name: "api::guest", Version: "private", Attributes: []*commonpb.KeyValue{{Key: "private", Value: ok.Value}}},
+			Spans: []*tracepb.Span{child},
+		},
+		{
+			Scope: &commonpb.InstrumentationScope{Name: "https://private"},
+			Spans: []*tracepb.Span{span("0000000000000004", "", "connect")},
+		},
+	}})
+	binarySpans, err := parseOTLPProto(payload, received)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jsonSpans, err := parseOTLPJSON([]byte(fmt.Sprintf(`{"resourceSpans":[{"scopeSpans":[
+		{"scope":{"name":"spin"},"spans":[
+			{"traceId":%q,"spanId":%q,"name":"execute_wasm_component api"},
+			{"traceId":%q,"spanId":%q,"parentSpanId":%q,"name":"spin_variables.get"}
+		]},
+		{"scope":{"name":"api::guest","version":"private","attributes":[{"key":"private","value":{"boolValue":true}}]},
+		 "spans":[{"traceId":%q,"spanId":%q,"parentSpanId":%q,"name":"validate","events":[
+			{"timeUnixNano":"invalid","name":"malformed"},
+			{"timeUnixNano":"%d","name":"checked","attributes":[{"key":"ok","value":{"boolValue":true}}]}
+		 ]}]},
+		{"scope":{"name":"https://private"},"spans":[{"traceId":%q,"spanId":"0000000000000004","name":"connect"}]}
+	]}]}`, traceA, handler, traceA, call, guest, traceA, guest, handler, eventTime, traceA)), received)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(binarySpans) != 4 || !reflect.DeepEqual(binarySpans, jsonSpans) {
+		t.Fatalf("spans differ: protobuf %+v, JSON %+v", binarySpans, jsonSpans)
+	}
+	root, host, user, detached := binarySpans[0], binarySpans[1], binarySpans[2], binarySpans[3]
+	if root.Scope != "spin" || host.Scope != "spin" || user.Scope != "api::guest" ||
+		host.ParentID != user.SpanID || user.ParentID != root.SpanID || detached.Scope != "other" || isNoiseSpan(detached) {
+		t.Fatalf("lost scope or parent: %+v", binarySpans)
+	}
+	want := []SpanEvent{{TimeMs: eventTime / 1_000_000, Name: "checked", Attrs: map[string]string{"ok": "true"}}}
+	if !reflect.DeepEqual(user.Events, want) {
+		t.Fatalf("guest events = %+v, want %+v", user.Events, want)
+	}
+	encoded, err := json.Marshal(binarySpans)
+	if err != nil || bytes.Contains(encoded, []byte("private")) || !bytes.Contains(encoded, []byte(`"scope":"api::guest"`)) {
+		t.Fatalf("unexpected scope metadata: %s (%v)", encoded, err)
+	}
+}
+
+func TestWITBoundaryKeepsIdentifiersWithoutArguments(t *testing.T) {
+	body := []byte(`{"resourceSpans":[{"scopeSpans":[{"scope":{"name":"spin"},"spans":[
+		{"spanId":"a","name":"wit-bindgen import","events":[{"name":"args"},{"name":"return"}],
+		"attributes":[{"key":"module","value":{"stringValue":"example:cart/checkout@1.2.0"}},
+		{"key":"function","value":{"stringValue":"[method]cart.reserve"}},
+		{"key":"component_id","value":{"stringValue":"private"}},{"key":"path","value":{"stringValue":"/private"}}]},
+		{"spanId":"b","name":"wit-bindgen export","events":[{"name":"return"}],
+		"attributes":[{"key":"module","value":{"stringValue":"/private"}},
+		{"key":"function","value":{"stringValue":"get(private)"}}]}
+	]}]}]}`)
+	recv := NewReceiver("")
+	req := httptest.NewRequest(http.MethodPost, "/v1/traces", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	recv.HandleOTLP(httptest.NewRecorder(), req)
+	got := recv.Spans()
+	if len(got) != 2 || len(got[0].Attrs) != 2 || got[0].Attrs["module"] != "example:cart/checkout@1.2.0" ||
+		got[0].Attrs["function"] != "[method]cart.reserve" || len(got[1].Attrs) != 0 {
+		t.Fatalf("unexpected WIT span attributes: %+v", got)
+	}
+	for _, s := range got {
+		if s.Component != "" || len(s.Events) != 0 {
+			t.Fatalf("WIT call payload retained: %+v", s)
 		}
 	}
 }

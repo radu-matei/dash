@@ -4,10 +4,21 @@ import type { TraceGroup, SpanNode } from './types'
 
 export const EXEC_WASM_PREFIX = 'execute_wasm_component '
 
+// Spin emits its own spans under the 'spin' instrumentation scope.
+// A different scope suggests guest instrumentation when nested inside a
+// handler. Old exports without scopes still use the existing Spin rules.
+export function isGuestSpan(span: Span) {
+  return !!span.scope && span.scope !== 'spin'
+}
+
+export function isHandlerSpan(span: Span) {
+  return !isGuestSpan(span) && span.name?.startsWith(EXEC_WASM_PREFIX)
+}
+
 // Traffic and Traces count the same component executions. Supporting spans
 // (HTTP clients, storage) don't add calls to either view.
 export function appHandler(span: Span, components: { has(id: string): boolean }) {
-  if (!span.name?.startsWith(EXEC_WASM_PREFIX)) return
+  if (!isHandlerSpan(span)) return
   const component = spanComponent(span)
   if (components.has(component)) return component
 }
@@ -24,14 +35,14 @@ export function traceCallCounts(spans: Span[], app: AppInfo | null) {
 // Older Dash receivers discarded OTLP kind. Spin's instrumentation namespace
 // still distinguishes incoming requests from detached HTTP client spans.
 export function isHttpServerSpan(span: Span) {
-  if (span.kind === 'client') return false
+  if (isGuestSpan(span) || span.kind === 'client') return false
   const attrs = span.attrs ?? {}
   return attrs['code.namespace'] === 'spin_trigger_http::server' ||
     (span.kind === 'server' && !!(attrs['http.request.method'] || attrs['http.method'] || attrs['http.route']))
 }
 
 export function isHttpClientSpan(span: Span) {
-  if (isHttpServerSpan(span)) return false
+  if (isGuestSpan(span) || isHttpServerSpan(span)) return false
   const attrs = span.attrs ?? {}
   if (span.name === 'spin_outbound_http.send_request' || attrs['code.namespace']?.startsWith('spin_factor_outbound_http')) return true
   if (span.kind === 'client' && (attrs['url.full'] || attrs['http.url'])) return true
@@ -108,32 +119,32 @@ export function groupTraces(spans: Span[], routeMap: Map<string, string>): Trace
     const servers = rootSpan ? [] : sorted.filter(isHttpServerSpan)
     const entry = servers.length === 1 && !sorted.some(s => s.spanId === servers[0].parentId) ? servers[0] : undefined
     const root = rootSpan ?? entry ?? sorted[0]
-    const clientRoot = !!rootSpan && (rootSpan.kind === 'client' || isHttpClientSpan(rootSpan))
+    const clientRoot = !!rootSpan && !isGuestSpan(rootSpan) && (rootSpan.kind === 'client' || isHttpClientSpan(rootSpan))
     const startMs = new Date(sorted[0].startTime).getTime()
     const durationMs = elapsedMs(sorted, sorted[0].startTime)
-    const rootAttrs = root?.attrs ?? {}
+    const rootAttrs = isGuestSpan(root) ? {} : root.attrs ?? {}
     // Match the root to its manifest route before looking at nested handlers.
     // The resource-level service name ("spin") alone doesn't identify a component.
     const httpRoute = rootAttrs['http.route']
-    const execSpan = sorted.find(s => s.name?.startsWith(EXEC_WASM_PREFIX))
+    const execSpan = sorted.find(isHandlerSpan)
     const component =
       (!clientRoot && routeMap.get(httpRoute)) || rootAttrs.component_id ||
       (execSpan && spanComponent(execSpan)) ||
-      sorted.find(s => s.component && s.component !== 'spin')?.component || ''
+      sorted.find(s => !isGuestSpan(s) && s.component && s.component !== 'spin')?.component || ''
     const components = new Set<string>()
     if (component) components.add(component)
     for (const s of sorted) {
       const id = spanComponent(s)
-      if (id && (id !== 'spin' || s.name.startsWith(EXEC_WASM_PREFIX) || s.attrs?.component_id)) components.add(id)
+      if (id && (id !== 'spin' || isHandlerSpan(s) || s.attrs?.component_id)) components.add(id)
     }
     const httpMethod = rootAttrs['http.method'] ?? rootAttrs['http.request.method']
 
     return {
-      traceId, rootName: root?.name ?? traceId.slice(0, 8),
+      traceId, rootName: isGuestSpan(root) ? 'Scope · ' + root.scope : root.name || traceId.slice(0, 8),
       component,
       components,
       startMs, endMs: startMs + durationMs, durationMs,
-      responseMs: httpMethod && !clientRoot && roots.length <= 1 && !root.name.startsWith(EXEC_WASM_PREFIX)
+      responseMs: httpMethod && !clientRoot && roots.length <= 1 && !isHandlerSpan(root)
         ? (rootSpan ?? entry)?.durationMs : undefined,
       clientRoot,
       spanCount: ss.length,
@@ -154,8 +165,8 @@ export function groupTraces(spans: Span[], routeMap: Map<string, string>): Trace
 // private service chain the parent HTTP client span holds the request URL.
 // A direct parent handler represents a different call and must be ignored.
 export function handlerRequest(span: Span, parent?: Span) {
-  const own = span.attrs ?? {}
-  const http = parent?.name.startsWith(EXEC_WASM_PREFIX) ? {} : parent?.attrs ?? {}
+  const own = isGuestSpan(span) ? {} : span.attrs ?? {}
+  const http = parent && !isGuestSpan(parent) && !isHandlerSpan(parent) ? parent.attrs ?? {} : {}
   const method = own['http.request.method'] ?? own['http.method'] ?? http['http.request.method'] ?? http['http.method']
   function path(attrs: Record<string, string>) {
     const direct = attrs['url.path'] ?? attrs['http.target']
@@ -175,7 +186,7 @@ export function buildTree(spans: Span[]): SpanNode[] {
   const roots: SpanNode[] = []
   for (const node of map.values()) {
     const parent = node.span.parentId ? map.get(node.span.parentId) : undefined
-    if (node.span.name.startsWith(EXEC_WASM_PREFIX)) node.request = handlerRequest(node.span, parent?.span)
+    if (isHandlerSpan(node.span)) node.request = handlerRequest(node.span, parent?.span)
     if (parent) parent.children.push(node)
     else roots.push(node)
   }
@@ -197,6 +208,37 @@ export function flattenTree(nodes: SpanNode[], collapsed?: Set<string>): SpanNod
   }
   nodes.forEach(visit)
   return out
+}
+
+// Promote handlers through hidden client and runtime spans, keeping each
+// call under its nearest visible caller. Keep the original nodes so that
+// details, search and focus still have the full span and request context.
+function handlerSiblings(nodes: SpanNode[]) {
+  const handlers: SpanNode[] = []
+  function collect(node: SpanNode) {
+    if (isHandlerSpan(node.span)) handlers.push(node)
+    else node.children.forEach(collect)
+  }
+  nodes.forEach(collect)
+  return handlers.sort((a, b) => startDeltaMs(a.span.startTime, b.span.startTime))
+}
+
+const MAX_INDENTS = 8
+
+export function waterfallRows(roots: SpanNode[], handlersOnly: boolean, collapsed?: ReadonlySet<string>) {
+  // A true guide continues past this branch to the next visible sibling.
+  const rows: { node: SpanNode; guides: boolean[] }[] = []
+  function visit(node: SpanNode, guides: boolean[]) {
+    rows.push({ node, guides })
+    if (!handlersOnly && collapsed?.has(node.span.spanId)) return
+    const children = handlersOnly ? handlerSiblings(node.children) : node.children
+    children.forEach((child, i) => {
+      visit(child, [...guides, i < children.length - 1].slice(-MAX_INDENTS))
+    })
+  }
+  const visible = handlersOnly ? handlerSiblings(roots) : roots
+  visible.forEach(root => visit(root, []))
+  return rows
 }
 
 // A child's execution can outlast its caller. Use the actual parent chain,
@@ -228,8 +270,27 @@ export function handlerOrdinals(handlers: SpanNode[]) {
 }
 
 export function spanComponent(span: Span): string {
-  if (span.name?.startsWith(EXEC_WASM_PREFIX)) return span.name.slice(EXEC_WASM_PREFIX.length).trim()
+  if (isGuestSpan(span)) return ''
+  if (isHandlerSpan(span)) return span.name.slice(EXEC_WASM_PREFIX.length).trim()
   return span.attrs?.component_id ?? span.component ?? ''
+}
+
+// The flattened tree is parent-first, including when a subtree is focused.
+// Only a recorded handler can attribute guest work to a component. An
+// unrelated root, a route match or a guest's component_id is insufficient.
+export function waterfallComponents(nodes: SpanNode[], rootComponent?: string) {
+  const components = new Map<string, string>()
+  const owners = new Map<string, string>()
+  for (const { span } of nodes) {
+    const explicit = spanComponent(span)
+    const owner = isHandlerSpan(span) ? explicit : span.parentId && owners.get(span.parentId)
+    if (owner) owners.set(span.spanId, owner)
+    const inherited = span.parentId ? components.get(span.parentId) : rootComponent
+    const component = isGuestSpan(span) ? owner
+      : explicit && (explicit !== 'spin' || isHandlerSpan(span) || span.attrs?.component_id) ? explicit : inherited
+    if (component) components.set(span.spanId, component)
+  }
+  return components
 }
 
 /** Trace list and waterfall search cover the same evidence, including embedded events. */
@@ -237,7 +298,7 @@ export function matchesSpan(span: Span, query: string): boolean {
   const match = (value: string) => value.toLowerCase().includes(query)
   const attributesMatch = (attrs?: Record<string, string>) =>
     Object.entries(attrs ?? {}).some(([k, v]) => match(k) || match(String(v)))
-  return match(span.name) || match(span.spanId) || match(span.component ?? '') ||
+  return match(span.name) || match(span.spanId) || match(span.component ?? '') || match(span.scope ?? '') ||
     attributesMatch(span.attrs) || !!span.events?.some(ev => match(ev.name) || attributesMatch(ev.attrs))
 }
 
@@ -264,7 +325,7 @@ export function traceSummary(trace: TraceGroup, app: AppInfo | null, selectedSpa
   }
   if (trace.clientRoot) lines.push('Client operation · caller not recorded')
   if (components.length) lines.push('Components ' + components.slice(0, 12).join(', ') + (components.length > 12 ? ', …' : ''))
-  const handlers = trace.spans.filter(s => s.name.startsWith(EXEC_WASM_PREFIX))
+  const handlers = trace.spans.filter(isHandlerSpan)
   const errors = trace.spans.filter(spanFailed)
   const describe = (s: Span) => {
     const component = spanComponent(s)
@@ -272,7 +333,7 @@ export function traceSummary(trace: TraceGroup, app: AppInfo | null, selectedSpa
     if (/^(?!0{16}$)[0-9a-f]{16}$/i.test(s.spanId)) fields.push(s.spanId)
     const delta = startDeltaMs(s.startTime, trace.spans[0].startTime)
     fields.push('+' + (delta ? fmtDuration(delta) : '0ms'))
-    if (s.name.startsWith(EXEC_WASM_PREFIX)) fields.push('handler')
+    if (isHandlerSpan(s)) fields.push('handler')
     const status = s.attrs?.['http.response.status_code'] || s.attrs?.['http.status_code']
     if (/^[1-5]\d{2}$/.test(status ?? '')) fields.push('HTTP ' + status)
     if (s.status === 'ERROR') fields.push('OTel ERROR')

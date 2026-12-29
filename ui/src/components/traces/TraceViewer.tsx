@@ -8,9 +8,10 @@ import { LiveButton, PageTitle, SearchField } from '../Workspace'
 import { testLink } from '../http-testing/suite'
 import { useAppStore } from '../../store/appContext'
 import ComponentTabs from '../ComponentTabs'
-import { buildColorMap, buildRouteMap, groupTraces, hasHttpRoot, isExplorerTrace, fmtTime, traceCallCounts, traceSummary, matchesSpan } from './traceUtils'
+import { buildColorMap, buildRouteMap, groupTraces, hasHttpRoot, isExplorerTrace, fmtTime, traceCallCounts, traceSummary, matchesSpan, isGuestSpan } from './traceUtils'
 import { useTracePolling } from './useTracePolling'
 import TraceList from './TraceList'
+import TraceMap from './TraceMap'
 import Waterfall from './Waterfall'
 import RelatedLogs from './RelatedLogs'
 import DurationChart from './DurationChart'
@@ -30,7 +31,8 @@ export default function TraceViewer() {
   const [longest, setLongest] = useState(false)
   const [compareMode, setCompareMode] = useState(false)
   const [compareTraces, setCompareTraces] = useState<[string, string] | null>(null)
-  const [activeTab, setActiveTab] = useState<'waterfall' | 'logs'>('waterfall')
+  const view = params.get('view')
+  const activeTab = view === 'map' || view === 'logs' ? view : 'waterfall'
   const [listHeight, setListHeight] = useState(180)
   const [expanded, setExpanded] = useState(false)
   const containerRef = useRef<HTMLDivElement>(null)
@@ -52,14 +54,18 @@ export default function TraceViewer() {
   const exactTrace = params.get('only') === '1' ? selected : null
   const filtered = filter || errorsOnly || requestsOnly || compFilter !== '' || hasTimeFilter || exactTrace
 
-  function updateParams(changes: Record<string, string | null>, remove: string[] = []) {
+  function paramsWith(changes: Record<string, string | null>, remove: string[] = []) {
     const next = new URLSearchParams(params)
     for (const key of remove) next.delete(key)
     for (const [k, v] of Object.entries(changes)) {
       if (v === null) next.delete(k)
       else next.set(k, v)
     }
-    setParams(next, { replace: true })
+    return next
+  }
+
+  function updateParams(changes: Record<string, string | null>, remove: string[] = []) {
+    setParams(paramsWith(changes, remove), { replace: true })
   }
 
   function clearFilters() {
@@ -108,9 +114,8 @@ export default function TraceViewer() {
   }, [hasTimeFilter, timeFrom, timeTo, traces, selected])
 
   useEffect(() => {
-    setActiveTab('waterfall')
     if (!selected) setExpanded(false)
-  }, [selected, selectedSpanId])
+  }, [selected])
 
   // Local filters replace the current URL. Opening a destination from the
   // command palette, a link or history must also leave comparison mode.
@@ -119,14 +124,11 @@ export default function TraceViewer() {
       setCompareMode(false)
       setCompareTraces(null)
     }
-    if (navigation !== 'REPLACE') {
-      setActiveTab('waterfall')
-    }
   }, [locationKey, navigation, selected])
 
   // Keep collecting late spans during inspection unless the user pauses the feed.
   const selectedTrace = allGrouped.find(t => t.traceId === selected)
-  const test = selectedTrace?.spans.find(span => span.name.startsWith('Hurl ') && span.attrs?.['test.file'])?.attrs
+  const test = selectedTrace?.spans.find(span => !isGuestSpan(span) && span.name.startsWith('Hurl ') && span.attrs?.['test.file'])?.attrs
   const operation = selectedTrace?.httpMethod && selectedTrace.httpPath
     ? selectedTrace.httpMethod + ' ' + selectedTrace.httpPath.split(/[?#]/)[0]
     : selectedTrace?.rootName
@@ -150,7 +152,7 @@ export default function TraceViewer() {
       })
       return
     }
-    updateParams({ trace: traceId, span: null }, !traceId && exactTrace ? TEST_FILTERS : [])
+    updateParams({ trace: traceId, span: null, view: traceId && activeTab === 'map' ? 'map' : null }, !traceId && exactTrace ? TEST_FILTERS : [])
   }
 
   function toggleCompare() {
@@ -184,7 +186,8 @@ export default function TraceViewer() {
         <div className="trace-chart"><DurationChart traces={traces} /></div>
         <SearchField
           label="Search traces"
-          placeholder="Search traces, spans, IDs…"
+          placeholder="Search traces, spans, scopes…"
+          title="Search trace and span IDs, names, scopes, attributes and events"
           value={filter}
           onChange={search => {
             setExpanded(false)
@@ -228,7 +231,7 @@ export default function TraceViewer() {
               onClick={() => updateParams({ requests: requestsOnly ? null : '1' })}
               aria-pressed={requestsOnly}
               aria-label="HTTP roots only" className="btn-secondary trace-filter"
-              title="Show incoming HTTP requests, including those with an upstream parent outside Dash"
+              title="Show incoming HTTP requests, including those with an upstream parent outside Dash. Turn off to include standalone spans from other scopes."
             >
               <Globe size={14} /> <span>HTTP roots<span className="trace-filter-extra"> only</span></span>
             </button>
@@ -290,6 +293,9 @@ export default function TraceViewer() {
             <Activity size={21} />
             {!ready ? 'Loading traces…' : filtered ? <>
               <strong>No traces match these filters.</strong>
+              {requestsOnly && <button className="btn-ghost" onClick={() => updateParams({ requests: null })}>
+                Include traces without HTTP roots
+              </button>}
               <button onClick={clearFilters} className="btn-secondary">Clear filters</button>
             </> : paused ? <>
               <strong>Live updates are paused.</strong>
@@ -315,6 +321,9 @@ export default function TraceViewer() {
                   compFilter={compFilter}
                   maxDuration={maxDuration}
                   onSelect={selectTrace}
+                  mapLink={compareMode ? undefined : id => '?' + paramsWith({
+                    trace: id, span: id === selected ? selectedSpanId : null, view: 'map',
+                  })}
                   compareSelection={compareTraces}
                 />
               </div>
@@ -366,11 +375,11 @@ export default function TraceViewer() {
                     <CopyButton text={selectedTrace.traceId} label="Copy trace ID" />
                   </div>
                   <div className="tab-group">
-                    {([['waterfall', 'Waterfall'], ['logs', 'Related logs']] as const).map(([tab, label]) => (
+                    {([['waterfall', 'Waterfall'], ['map', 'Map'], ['logs', 'Related logs']] as const).map(([tab, label]) => (
                       <button
-                        key={tab} onClick={() => setActiveTab(tab)} aria-pressed={activeTab === tab} aria-label={label}
+                        key={tab} onClick={() => updateParams({ view: tab === 'waterfall' ? null : tab })} aria-pressed={activeTab === tab} aria-label={label}
                         className={`tab px-2 ${activeTab === tab ? 'tab-active' : ''}`}
-                      >{tab === 'logs' ? <><span className="max-sm:hidden">{label}</span><span className="sm:hidden">Logs</span></> : label}</button>
+                      >{tab === 'map' ? <><Workflow size={14} />Map</> : tab === 'logs' ? <><span className="max-sm:hidden">{label}</span><span className="sm:hidden">Logs</span></> : label}</button>
                     ))}
                   </div>
                   <div className="trace-actions">
@@ -384,13 +393,6 @@ export default function TraceViewer() {
                       aria-label="Test result" title={'View test result for ' + test['test.file']}
                     >
                       <FlaskConical size={15} /><span className="trace-action-label">Test result</span>
-                    </Link>}
-                    {calls.has(selectedTrace.traceId) && <Link
-                      className="btn-secondary text-xs h-8 px-2 whitespace-nowrap"
-                      to={'/app?' + selection}
-                      aria-label="Show on map" title={selectedSpanId ? 'Locate this span on the application map' : 'Isolate this trace on the application map'}
-                    >
-                      <Workflow size={15} /><span className="trace-action-label">Map</span>
                     </Link>}
                     <Link
                       className="btn-secondary text-xs h-8 px-2 whitespace-nowrap"
@@ -412,17 +414,20 @@ export default function TraceViewer() {
                   </button>
                 </div>
 
-                {activeTab === 'waterfall' ? (
-                  <Waterfall
-                    key={selectedTrace.traceId}
-                    trace={selectedTrace}
-                    colorMap={colorMap}
-                    selectedSpanId={selectedSpanId}
-                    onSelectSpan={span => updateParams({ span })}
-                  />
-                ) : (
-                  <RelatedLogs trace={selectedTrace} />
-                )}
+                <Waterfall
+                  key={selectedTrace.traceId}
+                  trace={selectedTrace}
+                  visible={activeTab === 'waterfall'}
+                  colorMap={colorMap}
+                  selectedSpanId={selectedSpanId}
+                  onSelectSpan={span => updateParams({ span })}
+                />
+                {activeTab === 'map' && (app ? <TraceMap
+                  key={selectedTrace.traceId} app={app} trace={selectedTrace} span={selectedSpanId}
+                  onSelect={span => updateParams({ span })}
+                  spanLink={span => '?' + paramsWith({ span, view: null })}
+                /> : <div className="trace-empty" role="status">Loading components…</div>)}
+                {activeTab === 'logs' && <RelatedLogs trace={selectedTrace} />}
               </div>
             )}
           </div>

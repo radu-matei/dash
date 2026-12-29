@@ -10,6 +10,7 @@
  * refresh() forces an immediate re-fetch (used by mutation flows).
  */
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import type { TrafficWindow } from '../components/overview/activity'
 import { browserAppUrl } from './appUrl'
 import { manifestColors } from '../componentColors'
 import { getApp, type AppInfo } from '../api/client'
@@ -22,6 +23,10 @@ interface AppContextValue {
   app: AppInfo | null
   appUrl?: string
   colors: Map<string, string>
+  // Keep the traffic window across navigation to HTTP Tests. No span data
+  // is persisted to storage or shared with other tabs.
+  trafficWindow: TrafficWindow | null
+  setTrafficWindow: (window: TrafficWindow | null) => void
   refresh: () => void
   /** Signal that Spin is restarting — clears listenAddr and fast-polls until it's back. */
   notifyRestart: () => void
@@ -29,10 +34,11 @@ interface AppContextValue {
   notifyBuilding: () => void
 }
 
-const AppCtx = createContext<AppContextValue>({ app: null, colors: new Map(), refresh: () => {}, notifyRestart: () => {}, notifyBuilding: () => {} })
+const AppCtx = createContext<AppContextValue>({ app: null, colors: new Map(), trafficWindow: null, setTrafficWindow: () => {}, refresh: () => {}, notifyRestart: () => {}, notifyBuilding: () => {} })
 
 export function AppProvider({ children }: { children: ReactNode }) {
   const [app, setApp] = useState<AppInfo | null>(null)
+  const [trafficWindow, setTrafficWindow] = useState<TrafficWindow | null>(null)
   const [tick, setTick] = useState(0)
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const overrideRef = useRef<{ status: 'restarting' | 'building'; notBefore: number } | null>(null)
@@ -104,7 +110,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const colors = useMemo(() => manifestColors(app?.components ?? []), [app?.components])
   const display = app?.listenAddr && app.status !== 'running' ? { ...app, listenAddr: undefined } : app
   const appUrl = browserAppUrl(display?.listenAddr, window.location.hostname)
-  return <AppCtx.Provider value={{ app: display, appUrl, colors, refresh, notifyRestart, notifyBuilding }}>{children}</AppCtx.Provider>
+  return <AppCtx.Provider value={{ app: display, appUrl, colors, trafficWindow, setTrafficWindow, refresh, notifyRestart, notifyBuilding }}>{children}</AppCtx.Provider>
 }
 
 export const useAppStore = () => useContext(AppCtx)

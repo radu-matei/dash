@@ -59,7 +59,7 @@ func init() {
 	rootCmd.Flags().IntVar(&port, "port", 3001, "port for the dashboard HTTP server")
 	rootCmd.Flags().IntVar(&otelPort, "otel-port", 4318, "port for the built-in OTLP receiver")
 	rootCmd.Flags().BoolVar(&noOpen, "no-open", false, "do not open the browser automatically")
-	rootCmd.Flags().StringVar(&otelForwardTo, "otel-forward-to", "", "forward original OTLP data to this collector URL before local SQLite redaction")
+	rootCmd.Flags().StringVar(&otelForwardTo, "otel-forward-to", "", "forward original OTLP data to this collector URL before local redaction")
 	rootCmd.Flags().BoolVar(&allowEdits, "allow-edits", false, "allow the dashboard to modify spin.toml (add/remove components, variables, bindings)")
 }
 

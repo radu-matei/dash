@@ -640,52 +640,36 @@ func runBuildAndRestart(opts *Options, label string) {
 	}
 }
 
-// spinTomlHandler handles GET (read raw file) and POST (write + validate + restart).
-func spinTomlHandler(opts *Options, cfgMu *sync.RWMutex) http.HandlerFunc {
+func saveSpinTomlHandler(opts *Options, cfgMu *sync.RWMutex) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		tomlPath := filepath.Join(opts.Dir, "spin.toml")
-
-		switch r.Method {
-		case http.MethodGet:
-			content, err := os.ReadFile(tomlPath)
-			if err != nil {
-				jsonErr(w, http.StatusInternalServerError, "reading spin.toml: "+err.Error())
-				return
-			}
-			jsonOK(w, map[string]string{"content": string(content)})
-
-		case http.MethodPost:
-			var req struct {
-				Content string `json:"content"`
-			}
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-				jsonErr(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
-				return
-			}
-
-			// Validate: must be parseable TOML before touching disk.
-			var tmp interface{}
-			if _, err := toml.NewDecoder(bytes.NewBufferString(req.Content)).Decode(&tmp); err != nil {
-				jsonErr(w, http.StatusUnprocessableEntity, "TOML syntax error: "+err.Error())
-				return
-			}
-
-			if err := os.WriteFile(tomlPath, []byte(req.Content), 0o644); err != nil {
-				jsonErr(w, http.StatusInternalServerError, "writing spin.toml: "+err.Error())
-				return
-			}
-
-			cfgMu.Lock()
-			_ = opts.Cfg.Reload(opts.EnvOverrides, opts.CliOverrides)
-			cfgMu.Unlock()
-
-			go func() { _ = opts.Runner.Restart() }()
-
-			jsonOK(w, map[string]string{"message": "spin.toml saved. Spin is restarting."})
-
-		default:
-			jsonErr(w, http.StatusMethodNotAllowed, "GET or POST required")
+		var req struct {
+			Content string `json:"content"`
 		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			jsonErr(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
+			return
+		}
+
+		// Validate: must be parseable TOML before touching disk.
+		var tmp interface{}
+		if _, err := toml.NewDecoder(bytes.NewBufferString(req.Content)).Decode(&tmp); err != nil {
+			jsonErr(w, http.StatusUnprocessableEntity, "TOML syntax error: "+err.Error())
+			return
+		}
+
+		if err := os.WriteFile(tomlPath, []byte(req.Content), 0o644); err != nil {
+			jsonErr(w, http.StatusInternalServerError, "writing spin.toml: "+err.Error())
+			return
+		}
+
+		cfgMu.Lock()
+		_ = opts.Cfg.Reload(opts.EnvOverrides, opts.CliOverrides)
+		cfgMu.Unlock()
+
+		go func() { _ = opts.Runner.Restart() }()
+
+		jsonOK(w, map[string]string{"message": "spin.toml saved. Spin is restarting."})
 	}
 }
 

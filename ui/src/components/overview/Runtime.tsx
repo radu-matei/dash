@@ -1,6 +1,6 @@
 import { useMemo } from 'react'
 import { Link } from 'react-router-dom'
-import { Activity, Box, Boxes, ScrollText, X } from 'lucide-react'
+import { Activity, Box, Boxes, ScrollText } from 'lucide-react'
 import type { AppInfo } from '../../api/client'
 import { useLiveSpans } from './useLiveSpans'
 import CallActivity from './CallActivity'
@@ -12,13 +12,15 @@ import { ApplicationTargets } from './Composition'
 import ApplicationMap from './ApplicationMap'
 import { componentRole, invocations, type Selection } from './model'
 import { serviceOperations } from './trafficServices'
-import { linkedCall } from './activity'
-import { buildRouteMap, fmtDuration, groupTraces, spanFailed } from '../traces/traceUtils'
+import { linkedCall, trafficSpans } from './activity'
+import { useAppStore } from '../../store/appContext'
+import { buildRouteMap, fmtDuration, groupTraces, isHandlerSpan, spanFailed } from '../traces/traceUtils'
 import './overview.css'
 
 export function useRuntime(app: AppInfo | null, trace: string, spanId: string) {
   const { allSpans, error, ready } = useLiveSpans()
-  const spans = useMemo(() => trace ? allSpans.filter(s => s.traceId === trace) : allSpans, [allSpans, trace])
+  const { trafficWindow } = useAppStore()
+  const spans = useMemo(() => trafficSpans(allSpans, trafficWindow, trace), [allSpans, trafficWindow, trace])
   const calls = useMemo(() => app ? invocations(spans, app) : [], [app, spans])
   const operations = useMemo(() => app ? serviceOperations(spans, app) : [], [app, spans])
   const target = useMemo(() => trace && spanId ? linkedCall(spans, calls, spanId) : undefined, [trace, spanId, calls, spans])
@@ -27,15 +29,16 @@ export function useRuntime(app: AppInfo | null, trace: string, spanId: string) {
     const failed = new Set<string>()
     const explorer = new Set<string>()
     const handlers = new Set<string>()
-    for (const s of spans) {
+    for (const s of allSpans) {
       if (spanFailed(s)) failed.add(s.traceId)
+      if (!isHandlerSpan(s)) continue
       if (s.name === 'execute_wasm_component dash-kv-explorer') explorer.add(s.traceId)
-      else if (s.name.startsWith('execute_wasm_component ')) handlers.add(s.traceId)
+      else handlers.add(s.traceId)
     }
     for (const id of explorer) if (!handlers.has(id)) failed.delete(id)
     return failed.size
-  }, [spans])
-  return { trace, calls, operations, spans, spanId, target, detail, failedTraces, ready, error }
+  }, [allSpans])
+  return { trace, calls, operations, spans, allSpans, spanId, target, detail, failedTraces, ready, error }
 }
 
 interface Props {
@@ -67,7 +70,6 @@ function TraceScope({ runtime, history }: Pick<Props, 'runtime' | 'history'>) {
     {error && <Link className="text-red-700 hover:underline font-medium" to={traceUrl(error.spanId)}>First error →</Link>}
     {ready && !detail && <span>Trace unavailable in the current session.</span>}
     {detail && spanId && !target && <span>No handler linked to this span.</span>}
-    <Link className="overview-link ml-auto" to="/app?view=traffic"><X size={14} />Show all calls</Link>
   </div>
 }
 
@@ -78,7 +80,11 @@ export default function RuntimeBoard({ app, runtime, history, onSelect }: Props)
 
   return (
     <>
-      <div className="card map-panel" data-fullscreen={expanded} ref={panel}>
+      <div className="card map-panel" data-fullscreen={expanded} ref={panel}
+        onKeyDown={event => {
+          if (event.key !== 'Escape' || event.defaultPrevented || expanded || !history.traffic || history.live) return
+          if ((event.target as Element).closest('.call-rows, .map-canvas')) history.follow()
+        }}>
         {error && <p className="px-5 py-2 text-sm text-amber-800" role="alert">Telemetry may be stale. {error}</p>}
         <ApplicationMap app={app} history={history} onSelect={onSelect}
           trace={trace} expanded={expanded} onFullscreen={toggle}>

@@ -128,7 +128,7 @@
   .trace-search { width: 210px; }
   .trace-heading .tab-group, .trace-heading .trace-actions { order: 1; }
   .trace-heading .trace-actions { margin-left: auto; }
-  .trace-identity { flex-basis: calc(100% - 96px); }
+  .trace-identity { flex-basis: calc(100% - 112px); }
 }
 @container workspace (max-width: 790px) {
   .trace-filters { flex-direction: column; align-items: stretch; }

@@ -2,11 +2,12 @@ import { SearchField } from '../Workspace'
 import { useLayoutEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import {
-  Activity, ArrowRight, ChevronDown, ChevronLeft, ChevronRight, ChevronUp,
-  CircleAlert, ExternalLink, Focus, Pause, Play, Radio, RotateCcw, Timer, X, ScanLine,
+  Activity, ArrowRight, Check, ChevronDown, ChevronRight, ChevronUp,
+  CircleAlert, ExternalLink, Focus, Pause, Play, Radio, Timer, X,
 } from 'lucide-react'
 import { fmtDuration, fmtTime } from '../traces/traceUtils'
 import { callOrigin, sourceName } from './activity'
+import CallControls from './CallControls'
 import type { History } from './useHistory'
 import type { Invocation } from './model'
 import './callActivity.css'
@@ -19,10 +20,10 @@ interface Props {
 }
 
 export default function CallActivity({ history, ready, error, trace }: Props) {
-  const { current, steps, position, seek, mode, follow, live, unseen } = history
+  const { current, steps, position, seek, mode, follow, live, unseen, canStep, playFrom } = history
   const { offset, mapCalls, query, failures, filter, filtered, focus, watching, toggleWatch } = history
   const playing = mode === 'playing'
-  const ended = position === steps.length - 1
+  const { controlPosition, ended } = history
   const [minimized, setMinimized] = useState(false)
   const list = useRef<HTMLDivElement>(null)
   const hasCalls = !!current
@@ -45,7 +46,7 @@ export default function CallActivity({ history, ready, error, trace }: Props) {
   }, [position, current?.key, steps.length, live, minimized])
 
   const state = live ? error ? 'Reconnecting' : ready ? trace ? 'Following trace' : 'Live' : 'Connecting'
-    : playing ? 'Replaying' : mode === 'finished' ? 'Replay complete' : 'Paused'
+    : playing ? 'Playing' : mode === 'finished' ? 'Finished' : 'Paused'
   const longest = steps.reduce((best, c, i) => c.duration > steps[best].duration ? i : best, 0)
   const maxDuration = steps[longest]?.duration ?? 0
   const failed = mapCalls.filter(c => c.failed).length
@@ -78,7 +79,7 @@ export default function CallActivity({ history, ready, error, trace }: Props) {
           {hasCalls && <span className="text-xs text-slate-500 tabular-nums">{clipped ? `${offset + 1}–${offset + steps.length} of ${mapCalls.length}` : steps.length}</span>}
         </button>
         <span role="status" title={live ? 'Completed handlers in start order. Spin may report several together.' : undefined} className={`call-mode ${live && !error && ready ? 'following' : playing ? 'playing' : ''}`}>
-          {playing ? <Play size={11} /> : live ? <i /> : <Pause size={11} />}{state}
+          {playing ? <Play size={11} /> : live ? <i /> : mode === 'finished' ? <Check size={12} /> : <Pause size={11} />}{state}
         </span>
         {!live && <span className="text-xs tabular-nums">Call {offset + position + 1} of {mapCalls.length}</span>}
         {!minimized && !watching && jump}
@@ -90,37 +91,24 @@ export default function CallActivity({ history, ready, error, trace }: Props) {
           <button type="button" className="call-failed" aria-pressed={failures} title="Only show failed calls"
             onClick={() => filter(query, !failures)}><CircleAlert size={13} />{failed} failed{failures && <X size={12} />}</button>}
         {!live && <span className="call-hint">{playing ? 'One handler per step. No requests are sent.' :
-          filtered ? 'Filtered calls' : 'New calls won’t move the map.'}</span>}
-        <div className="call-actions">
-          {!trace && live && ready && <button type="button" className="btn-secondary btn-sm" aria-pressed={watching}
-            aria-label={watching ? 'Cancel' : 'Follow next trace'} onClick={toggleWatch} title="Isolate the next new trace with a matching call">
-            {watching ? <><X size={14} />Cancel</> : <><ScanLine size={14} /><span className="call-wide">Follow next trace</span><span className="call-small">Next trace</span></>}
-          </button>}
-          {hasCalls && !watching && (live ? <>
+          filtered ? 'Filtered calls' : trace ? 'Select the call again to clear it.' : 'Select the call again to resume.'}</span>}
+        {hasCalls && !watching && <div className="call-actions">
+          {canStep && <CallControls position={controlPosition} ended={ended} playing={playing} playFrom={playFrom}
+            show={(index, play) => show(index - (trace ? offset : 0), play)} />}
+          {!trace && (live ?
             <button type="button" className="btn-secondary btn-sm" onClick={() => show(position)}
-              aria-label={trace ? 'Pause trace' : 'Pause live'} title="Hold the map on the latest call. New calls continue to arrive."><Pause size={13} /><span>Pause{!trace && <span className="call-wide"> live</span>}</span></button>
-            {steps.length > 1 && <button type="button" className="btn-secondary btn-sm" onClick={() => show(0, true)}
-              aria-label="Replay on map" title="Highlight recorded calls in start order without sending requests"><RotateCcw size={13} /><span>Replay<span className="call-wide"> on map</span></span></button>}
-          </> : <>
-            {steps.length > 1 && <>
-              <button type="button" className="btn-ghost btn-icon" title="Previous call" aria-label="Previous call"
-                disabled={position <= 0} onClick={() => show(position - 1)}><ChevronLeft size={16} /></button>
-              <button type="button" className="btn-secondary btn-sm" onClick={() => show(ended ? 0 : position, !playing)}>
-                {playing ? <Pause size={13} /> : ended ? <RotateCcw size={13} /> : <Play size={13} />}
-                {playing ? 'Pause' : ended ? 'Replay' : 'Play'}
-              </button>
-              <button type="button" className="btn-ghost btn-icon" title="Next call" aria-label="Next call"
-                disabled={ended} onClick={() => show(position + 1)}><ChevronRight size={16} /></button>
-            </>}
+              title="Hold the map on the latest call. New calls continue to arrive."><Pause size={13} />Pause live</button> :
             <button type="button" className="btn-primary btn-sm" onClick={follow}>
-              <Radio size={14} />{trace ? 'Follow trace' : 'Follow live'}{unseen > 0 && <span> · {unseen} new</span>}
-            </button>
-          </>)}
-        </div>
+              <Radio size={14} />Resume live{unseen > 0 && <span> · {unseen} new</span>}
+            </button>)}
+          {trace && unseen > 0 && <button type="button" className="btn-secondary btn-sm" onClick={follow}
+            title="Show the latest calls in this trace"><Radio size={14} />{unseen} new</button>}
+        </div>}
       </div>
       {watching && <div className="watch-call" role="status">
         <Radio size={15} /><span>Waiting for a new trace{query.trim() && <> matching “{query}”</>}{failures && ' with a failed call'}. Send a request to your app.</span>
         <Link className="overview-link ml-auto" to="/tests" target="_blank" rel="noopener">HTTP Tests <ExternalLink size={12} /></Link>
+        <button type="button" className="btn-secondary btn-sm" onClick={toggleWatch}><X size={14} />Cancel</button>
       </div>}
       <div id="call-log" hidden={minimized}>
         {!hasCalls && watching ? null : !hasCalls && filtered ? <div className="call-empty">
@@ -128,7 +116,7 @@ export default function CallActivity({ history, ready, error, trace }: Props) {
         </div> : !hasCalls ? <div className="call-empty">
           <Activity size={17} />
           {!ready ? 'Connecting to Spin…' : trace ? 'Waiting for a completed handler in this trace.' : 'Send a request to start following traffic.'}
-          {!trace && !watching && <Link to="/tests" className="overview-link ml-auto">HTTP Tests <ArrowRight size={14} /></Link>}
+          {!trace && !watching && <Link to="/tests" className="overview-link ml-auto" target="_blank" rel="noopener">HTTP Tests <ExternalLink size={12} /></Link>}
         </div> : <>
           <div className="call-columns">
             <span className="inline-flex items-center gap-1">Started <ChevronUp size={12} /></span>
@@ -148,14 +136,15 @@ export default function CallActivity({ history, ready, error, trace }: Props) {
               const description = [caller, call.component].filter(Boolean).join(' → ')
               const label = [fmtTime(call.start), call.operation, description, call.failed ? 'Failed' : call.status, fmtDuration(call.duration)].filter(Boolean).join(' · ')
               return <div key={call.key} className="call-row" role="listitem" aria-current={selected}>
-                <button type="button" className="call-select" aria-label={label} title={'Inspect ' + label} onClick={() => seek(i)}
+                <button type="button" className="call-select" aria-label={label} title={selected && !live ? (trace ? 'Clear selection' : 'Resume live') : 'Highlight ' + label} onClick={() => selected && !live ? follow() : seek(i)}
                   onKeyDown={e => {
                     if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return
                     e.preventDefault()
                     const next = i + (e.key === 'ArrowUp' ? -1 : 1)
-                    if (next < 0 || next >= steps.length) return
+                    const target = next + (trace ? offset : 0)
+                    if (target < 0 || target >= (trace ? mapCalls : steps).length) return
                     seek(next)
-                    list.current?.querySelectorAll<HTMLButtonElement>('.call-select')[next]?.focus({ preventScroll: true })
+                    requestAnimationFrame(() => list.current?.querySelector<HTMLButtonElement>('[aria-current=true] .call-select')?.focus({ preventScroll: true }))
                   }} />
                 <time dateTime={call.time}>{fmtTime(call.start)}</time>
                 <strong className="truncate">{call.operation}</strong>

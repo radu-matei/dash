@@ -4,7 +4,7 @@ import { loadModule } from './load-module.mjs'
 
 const { agentSnapshot, formatBrief } = await loadModule('src/components/overview/context.ts')
 const appContext = (...args) => formatBrief(agentSnapshot(...args))
-const { activityView, record, seekCall, sourceName, CALL_LIMIT, filterCalls, linkedCall, nextTrace } = await loadModule('src/components/overview/activity.ts')
+const { activityView, record, seekCall, sourceName, CALL_LIMIT, filterCalls, linkedCall, nextTrace, startWindow, earlierTraces, trafficSpans, requestBranch } = await loadModule('src/components/overview/activity.ts')
 const { variableValue } = await loadModule('src/components/overview/model.ts')
 const calls = (...keys) => keys.map(key => ({ key, component: 'checkout' }))
 
@@ -33,7 +33,37 @@ test('paused calls and the map stay pinned when a parent arrives late', () => {
   assert.equal(live.unseen, 0)
 })
 
-test('replay ends on its last call and stays there until explicitly released', () => {
+test('the feed steps only while paused and cannot play even if all calls share a trace', () => {
+  const rows = calls('entry', 'child').map(call => ({ ...call, traceId: 'one' }))
+  const live = activityView(rows, null)
+  assert.equal(live.canStep, false)
+  assert.equal(live.playFrom, undefined)
+  const paused = activityView(rows, record(rows, ''))
+  assert.equal(paused.canStep, true)
+  assert.equal(paused.playFrom, undefined)
+  const previous = activityView(rows, seekCall(record(rows, ''), 0))
+  assert.equal(previous.current.key, 'entry')
+  assert.equal(previous.mode, 'paused')
+  assert.equal(previous.playFrom, undefined)
+})
+
+test('an isolated trace starts at the beginning, resumes a selection and restarts at the end', () => {
+  const rows = calls('first', 'second', 'last')
+  const trace = activityView(rows, null, 'trace')
+  assert.equal(trace.canStep, true)
+  assert.equal(trace.playFrom, 0)
+  const paused = record(rows, 'trace', 'second')
+  assert.equal(activityView(rows, paused, 'trace').playFrom, 1)
+  const finished = seekCall(paused, 2, true)
+  assert.equal(activityView(rows, finished, 'trace').playFrom, 0)
+  for (const short of [[], calls('only')]) {
+    const view = activityView(short, null, 'trace')
+    assert.equal(view.canStep, false)
+    assert.equal(view.playFrom, undefined)
+  }
+})
+
+test('playback ends on its last call and stays there until explicitly released', () => {
   const initial = calls('first', 'second', 'last')
   const first = seekCall(record(initial, 'trace'), 0, true)
   assert.equal(first.mode, 'playing')
@@ -41,7 +71,7 @@ test('replay ends on its last call and stays there until explicitly released', (
   assert.equal(paused.mode, 'paused')
   const end = seekCall(paused, 2, true)
   assert.equal(end.mode, 'finished')
-  const view = activityView(calls('later'), end)
+  const view = activityView(calls('later'), end, 'trace')
   assert.equal(view.live, false)
   assert.equal(view.current.key, 'last')
   assert.equal(view.unseen, 1)
@@ -49,7 +79,7 @@ test('replay ends on its last call and stays there until explicitly released', (
   assert.equal(seekCall(end, 50).index, 2)
 })
 
-test('the replay window stays bounded and does not count existing older calls as new', () => {
+test('the call window stays bounded and does not count existing older calls as new', () => {
   const traffic = calls(...Array.from({ length: 200 }, (_, i) => String(i)))
   const paused = record(traffic, '')
   assert.equal(paused.calls.length, CALL_LIMIT)
@@ -72,7 +102,7 @@ test('overview distinguishes public, empty, missing and secret variable values',
   assert.doesNotMatch(summary, /600|private-test-value/)
 })
 
-test('follow next trace ignores new spans from an older trace, including a late parent', () => {
+test('isolating the next trace ignores new spans from an older trace, including a late parent', () => {
   const prior = new Set(['old'])
   const calls = [
     { traceId: 'old', component: 'worker', operation: 'POST /work', failed: true },
@@ -83,6 +113,35 @@ test('follow next trace ignores new spans from an older trace, including a late 
   assert.equal(nextTrace(matched.slice(0, 1), prior), undefined)
   assert.equal(nextTrace(matched, prior), 'new')
   assert.deepEqual(filterCalls(calls, '503 router new', false), [calls[2]])
+})
+
+test('a fresh traffic window excludes late exports and delayed batches without affecting trace links', () => {
+  const span = (traceId, ms) => ({ traceId, startTime: new Date(ms).toISOString() })
+  const known = span('known', 140)
+  const window = startWindow([known], 100)
+  const fresh = span('fresh', 100)
+  const service = span('fresh', 110)
+  const spans = [known, span('known', 160), span('old', 130), fresh, service, span('old', 95)]
+  assert.deepEqual(trafficSpans(spans, window, ''), [fresh, service])
+  assert.equal(nextTrace(spans, earlierTraces(spans, window)), 'fresh')
+  assert.deepEqual(trafficSpans(spans, window, 'old'), [spans[2], spans[5]])
+  assert.equal(trafficSpans(spans, null, ''), spans)
+  assert.deepEqual(trafficSpans(spans, startWindow(spans, 200), ''), [])
+  assert.deepEqual([...window.known], ['known'])
+})
+
+test('entry selection includes just its descendants, even with multiple requests in one trace', () => {
+  const entry = { traceId: 'a', key: 'a/1', source: 'trigger:http' }
+  const child = { traceId: 'a', key: 'a/2', parentKey: entry.key, source: 'component:web' }
+  const worker = { traceId: 'a', key: 'a/3', parentKey: child.key, source: 'component:db' }
+  const second = { ...entry, key: 'a/4' }
+  const detached = { traceId: 'a', key: 'a/6', chained: true }
+  const calls = [worker, child, entry, second, { ...child, key: 'a/5', parentKey: second.key },
+    detached, { ...child, key: 'b/2', traceId: 'b' }]
+  assert.deepEqual(requestBranch(calls, [entry]), [entry, child, worker])
+  assert.deepEqual(requestBranch(calls, [entry, child]), [entry, child])
+  assert.deepEqual(requestBranch(calls, [detached]), [detached])
+  assert.deepEqual(requestBranch(calls, []), [])
 })
 
 test('map links select the exact handler or direct request without guessing from a sibling', () => {
@@ -109,5 +168,24 @@ test('older links pin a window containing the requested call, without counting k
     assert.equal(view.offset + view.position, n)
     assert.equal(view.current.key, 'call-' + n)
     assert.equal(view.unseen, 1)
+  }
+})
+
+test('isolated playback traverses the whole trace while the visible rows stay bounded', () => {
+  const rows = calls(...Array.from({ length: 155 }, (_, i) => String(i)))
+  let snapshot = record(rows, 'trace')
+  for (let i = 0; i < rows.length; i++) {
+    const view = activityView(rows, snapshot, 'trace')
+    snapshot = seekCall(snapshot, i === 0 ? view.playFrom - view.offset : view.position + 1, true, true)
+    const next = activityView(rows, snapshot, 'trace')
+    assert.equal(next.current.key, String(i))
+    assert.equal(next.controlPosition, i)
+    assert.equal(next.steps.length, CALL_LIMIT)
+    assert.equal(next.ended, i === rows.length - 1)
+    assert.equal(next.mode, next.ended ? 'finished' : 'playing')
+  }
+  for (let i = rows.length - 2; i >= 0; i--) {
+    snapshot = seekCall(snapshot, snapshot.index - 1, false, true)
+    assert.equal(snapshot.calls[snapshot.index].key, String(i))
   }
 })

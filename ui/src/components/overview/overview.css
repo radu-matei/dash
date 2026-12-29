@@ -14,12 +14,12 @@
 .overview-link { display: inline-flex; gap: 5px; align-items: center; color: var(--teal); font-weight: 570; font-size: 13px; white-space: nowrap }
 .overview-link:hover, .component-button:hover strong { text-decoration: underline; text-underline-offset: 3px }
 .overview-link svg { flex: none }
-.overview .glyph { display: grid; place-items: center; flex: none; width: 32px; height: 32px; border-radius: 9px }
-.overview .teal { color: #11766b; background: #d9f7ef }
-.overview .purple { color: #7753ae; background: #f0eafa }
-.overview .blue { color: #2867ae; background: #e6f1ff }
-.overview .amber { color: #985b18; background: #fff1d9 }
-.overview .red { color: #b33536; background: #fce7e7 }
+:is(.overview, .trace-map) .glyph { display: grid; place-items: center; flex: none; width: 32px; height: 32px; border-radius: 9px }
+:is(.overview, .trace-map) .teal { color: #11766b; background: #d9f7ef }
+:is(.overview, .trace-map) .purple { color: #7753ae; background: #f0eafa }
+:is(.overview, .trace-map) .blue { color: #2867ae; background: #e6f1ff }
+:is(.overview, .trace-map) .amber { color: #985b18; background: #fff1d9 }
+:is(.overview, .trace-map) .red { color: #b33536; background: #fce7e7 }
 .map-toolbar, .overview-split header, .map-key {
   display: flex; align-items: center; flex-wrap: wrap; gap: 12px;
 }
@@ -33,6 +33,32 @@
 .map-toolbar button span { font-variant-numeric: tabular-nums }
 .map-toolbar button:where(:not(.dropdown-trigger)):enabled:hover { background: #eef2f8; border-color: #cbd5e1; color: var(--ink) }
 .map-toolbar button:disabled { opacity: .4 }
+.map-controls { margin-left: auto }
+.map-toolbar[data-traffic=true] .map-views { flex: none }
+.map-toolbar .map-return {
+  color: #155e9a; background: #edf6ff; border: 1px solid #c9e2f7; font-weight: 570;
+}
+@container map (width < 1090px) {
+  .map-toolbar[data-traffic=true] { padding-inline: 12px; gap: 8px }
+  .map-toolbar[data-traffic=true] .map-views button { padding-inline: 7px }
+  .map-toolbar[data-traffic=true] .map-fullscreen span { display: none }
+  .map-toolbar[data-traffic=true] .map-fullscreen { padding-left: 8px }
+}
+@container map (560px <= width < 960px) {
+  .map-toolbar[data-traffic=true] .map-controls { flex-basis: 100% }
+  .map-toolbar[data-traffic=true] .diagram-zoom { margin-left: auto }
+  .map-toolbar[data-traffic=true] h2 { display: none }
+}
+@container map (width < 560px) {
+  .map-toolbar[data-traffic=true] { justify-content: flex-start; gap: 6px }
+  .map-toolbar[data-traffic=true] .map-controls { display: contents }
+  /* Fullscreen is pinned to the right of this row, even when the call
+     count is hidden. Reserve the rest of the row for the view switch. */
+  .map-toolbar[data-traffic=true] .map-views { width: calc(100% - 38px) }
+  .map-toolbar[data-traffic=true] .map-views button { flex: auto; padding-inline: 4px }
+  .map-toolbar[data-traffic=true] .diagram-zoom { order: 1 }
+  .map-toolbar[data-traffic=true] .map-return { order: 2; margin-left: auto }
+}
 .map-canvas {
   position: relative; overflow: auto; display: flex; min-height: 248px;
   background: radial-gradient(circle, #d6e0ea .85px, transparent 1px) center / 18px 18px, #f8fbfe;
@@ -73,6 +99,23 @@
 .map-canvas .selected .map-label { fill: #0e6396 }
 .map-canvas .selected .map-pulse { stroke: #67b9fb }
 .map-node:is(:hover, :focus-visible) { border-color: #0e8fdd; box-shadow: 0 0 0 4px #0e8fdd20 }
+.map-node.map-host-card, .map-canvas[data-compact=true] .map-node.map-host-card {
+  flex-direction: column; align-items: stretch; gap: 0; padding: 0;
+}
+.map-host-main { flex: 1 1 0; display: flex; align-items: center; gap: 12px; padding: 0 14px; text-align: left; border-radius: 12px 12px 0 0 }
+.map-host-row {
+  display: flex; align-items: center; gap: 6px; flex: 0 0 32px; padding: 0 10px 0 14px;
+  border-top: 1px solid #e1e9f2; font-size: 12px; font-weight: 520; color: #355373; background: #f7faff;
+}
+.map-host-row:last-child { border-radius: 0 0 12px 12px }
+.map-host-row b { color: #0e6e65; font-variant-numeric: tabular-nums; font-weight: 620 }
+.map-host-row time { margin-left: auto; font-size: 11px; font-family: var(--font-mono, monospace) }
+.map-host-row svg { flex: none }
+.map-host-row[data-guest=true] { background: #f4f2ff; color: #5e4590 }
+.map-host-row[data-failed=true] { color: #ad363d; background: #fff3f2 }
+.map-host-row[data-muted=true]:not(:hover,:focus-visible) { color: #63748a; background: #f3f5f8 }
+.map-host-row:is(:hover, :focus-visible) { background: #dff7f1; color: #006a5d }
+.map-host-card:has(:focus-visible) { box-shadow: 0 0 0 3px #0e8fdd38 }
 .map-canvas .map-node.dim { opacity: .23; box-shadow: none }
 .map-key { padding: 7px 20px 11px; font-size: 12px; color: #566783; background: #f8fbfe }
 .map-key > span { display: flex; align-items: center; gap: 7px }
@@ -138,6 +181,32 @@ button.overview-row:hover, .overview-row[aria-current=true] { background: #f3f8f
 }
 
 .map-panel { container: map / inline-size; overflow: hidden }
+.trace-map { display: flex; flex-direction: column; flex: 1 0 270px }
+.trace-map .map-toolbar { min-height: 46px; padding: 8px 16px; justify-content: flex-start; gap: 8px }
+.trace-map .map-call-picker { width: clamp(150px, 100cqi - 920px, 300px); height: 30px; font-size: 12px }
+.map-playback { display: flex; gap: 2px; align-items: center }
+.map-playback .btn-secondary { min-width: 77px }
+.trace-map-count { font-size: 13px; font-weight: 560; color: var(--muted) }
+.trace-map .map-canvas { overflow-anchor: none; flex: 1 0 0; min-height: 152px }
+.trace-map .map-key { padding: 8px 16px }
+@container map (width < 1060px) {
+  .trace-map .map-toolbar { padding-inline: 10px; justify-content: space-between }
+  .trace-map .map-call-picker { flex: 1 1 0; max-width: 100% }
+  .trace-map .map-controls { flex-basis: 100%; justify-content: end }
+  .trace-map .map-controls .diagram-zoom { margin-left: auto }
+}
+@container map (width < 560px) {
+  .trace-map .map-toolbar { gap: 6px }
+  .trace-map .map-return { width: 30px; font-size: 0; gap: 0 }
+  .trace-map .map-controls { justify-content: flex-start }
+  .trace-map .map-controls button[aria-pressed] { padding-inline: 5px }
+  .trace-map .map-controls .diagram-zoom { margin-left: 0 }
+  .trace-map .map-controls .diagram-percent { min-width: 39px }
+  .trace-map .map-controls .diagram-zoom button { padding-inline: 3px }
+  .trace-map .map-controls:has(button:nth-child(3)[aria-pressed]) .diagram-zoom { margin-left: auto }
+  .trace-map .map-playback .btn-icon { width: 26px }
+  .trace-map .map-playback .btn-secondary { min-width: 65px }
+}
 .map-panel[data-fullscreen=true] {
   position: fixed; inset: 0; z-index: 45;
   display: flex; flex-direction: column; width: 100%; height: 100dvh;
@@ -165,6 +234,10 @@ button.overview-row:hover, .overview-row[aria-current=true] { background: #f3f8f
   .map-toolbar .map-fullscreen { padding-left: 10px }
 }
 @container map (width < 420px) {
+  .map-toolbar[data-traffic=true] { column-gap: 4px }
+  .map-toolbar[data-traffic=true] .diagram-percent { min-width: 39px }
+  .map-toolbar[data-traffic=true] .map-return > span::first-letter { text-transform: uppercase }
+  .map-toolbar[data-traffic=true] .map-return > span > span { display: none }
   .map-toolbar > div:last-child > button[aria-pressed] span { display: none }
   .map-toolbar { position: relative; gap: 7px; padding: 10px 12px }
   .map-toolbar h2 { max-width: 100%; padding-right: 32px }
@@ -209,7 +282,7 @@ button.overview-row:hover, .overview-row[aria-current=true] { background: #f3f8f
 }
 .map-views button[aria-pressed=true] svg { color: var(--teal) }
 .map-views span { color: #53637b; font-size: 11px; font-weight: 500; margin-left: 1px }
-.dropdown-trigger.map-focus { max-width: 154px; height: 30px; border-radius: 7px; color: #425570; font-size: 12px }
+.dropdown-trigger:is(.map-focus, .map-window) { max-width: 164px; height: 30px; border-radius: 7px; color: #425570; font-size: 12px }
 .map-canvas .no-traffic { margin: auto; display: grid; justify-items: center; gap: 6px; color: #526785; font-size: 13px; text-align: center; max-width: 95% }
 .no-traffic strong { color: var(--ink); font-size: 15px }
 .no-traffic svg { color: var(--teal); margin-bottom: 5px }
@@ -219,7 +292,8 @@ button.overview-row:hover, .overview-row[aria-current=true] { background: #f3f8f
   .map-toolbar h2 { display: none }
   .map-views { max-width: calc(100% - 36px) }
   .map-views button[aria-pressed] { padding: 0 6px; white-space: nowrap }
-  .dropdown-trigger.map-focus { max-width: 130px; gap: 4px; padding-inline: 6px }
+  .dropdown-trigger.map-focus { max-width: 130px }
+  .dropdown-trigger:is(.map-focus, .map-window) { gap: 4px; padding-inline: 6px }
 }
 @container map (width < 330px) { .map-views span { display: none } }
 
@@ -240,7 +314,7 @@ button.overview-row:hover, .overview-row[aria-current=true] { background: #f3f8f
   .map-views button[aria-pressed] { padding-inline: 8px }
   .map-toolbar { gap: 8px; padding-inline: 12px }
 }
-.map-focus[data-focused=true] { border-color: #9adaca; background: #edfbf8; color: var(--teal); font-weight: 570 }
+:is(.map-focus, .map-window)[data-focused=true] { border-color: #9adaca; background: #edfbf8; color: var(--teal); font-weight: 570 }
 .map-now:has(.map-path) { flex: 1 1 auto; justify-content: flex-end; max-width: 100% }
 .map-direction + .map-now { flex-basis: 60%; justify-content: flex-end }
 .map-path { color: #64748b; overflow-wrap: anywhere; max-height: 4.75em; overflow-y: auto }
@@ -317,6 +391,9 @@ dialog.inspector::backdrop { background:rgb(13 32 63 / .35); overscroll-behavior
 .map-operations:hover { background: #c9efe5; text-decoration: underline; text-underline-offset: 2px }
 @container map (max-width: 460px) {
   .map-now:has(.map-operations) code { display: none }
+  .map-now:has(.map-path) { flex-wrap: wrap; gap: 5px 8px; justify-content: flex-start }
+  .map-now .map-path { flex: 1 0 70% }
+  .map-now:has(.map-path) > .map-operations { margin-left: auto }
 }
 @media (prefers-reduced-motion: reduce) {
   .map-pulse { display: none }

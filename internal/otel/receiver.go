@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -13,6 +14,7 @@ import (
 
 	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
 	tracepb "go.opentelemetry.io/proto/otlp/trace/v1"
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
@@ -35,6 +37,25 @@ type SpanEvent struct {
 	Attrs  map[string]string `json:"attrs,omitempty"`
 }
 
+func spanEvent(e *tracepb.Span_Event) SpanEvent {
+	return SpanEvent{
+		TimeMs: int64(e.TimeUnixNano) / 1_000_000,
+		Name:   e.Name,
+		Attrs:  attrsMap(e.Attributes),
+	}
+}
+
+// Keep library identifiers such as crate::module and @org/package. A rejected
+// guest scope must remain distinct from an older exporter with no scope.
+var scopeIdentifier = regexp.MustCompile(`^@?[A-Za-z0-9_][A-Za-z0-9_-]*((::|[./])[A-Za-z0-9_][A-Za-z0-9_-]*)*$`)
+
+func scopeName(name string) string {
+	if name == "" || (len(name) <= 128 && scopeIdentifier.MatchString(name)) {
+		return name
+	}
+	return "other"
+}
+
 // Span is a simplified representation of an OTel span for the dashboard UI.
 type Span struct {
 	TraceID    string            `json:"traceId"`
@@ -42,6 +63,7 @@ type Span struct {
 	ParentID   string            `json:"parentId,omitempty"`
 	Name       string            `json:"name"`
 	Kind       string            `json:"kind,omitempty"`
+	Scope      string            `json:"scope,omitempty"`
 	Component  string            `json:"component,omitempty"`
 	StartTime  time.Time         `json:"startTime"`
 	Duration   int64             `json:"durationMs"`           // whole milliseconds for existing clients
@@ -153,6 +175,8 @@ func (r *Receiver) HandleOTLP(w http.ResponseWriter, req *http.Request) {
 			}
 			if isSQLiteSpan(s) {
 				redactSQLiteSpan(&s)
+			} else if (s.Scope == "" || s.Scope == "spin") && (s.Name == "wit-bindgen import" || s.Name == "wit-bindgen export") {
+				redactWITSpan(&s)
 			}
 			kept = append(kept, s)
 		}
@@ -168,13 +192,32 @@ func (r *Receiver) HandleOTLP(w http.ResponseWriter, req *http.Request) {
 // have its own trace even when the operation ran during an HTTP request.
 // Retain those operations with their exported IDs and redact SQL as usual.
 func isNoiseSpan(s Span) bool {
-	if s.ParentID != "" {
+	// A guest may start its own trace with the same names as Spin setup spans.
+	if s.ParentID != "" || (s.Scope != "" && s.Scope != "spin") {
 		return false
 	}
 	if s.Name == "connect" || strings.HasPrefix(s.Name, "connect ") {
 		return true
 	}
 	return isSQLiteSpan(s) && s.Kind != "client"
+}
+
+// Wasmtime can log call arguments and results as events at TRACE level.
+// Keep the public interface identifiers only, including for custom hosts.
+var witModule = regexp.MustCompile(`^([a-z][a-z0-9-]*:[a-z][a-z0-9-]*/)?[a-z][a-z0-9-]*(@[0-9][0-9a-z.-]*)?$`)
+var witFunction = regexp.MustCompile(`^(\[(method|static)\][a-z][a-z0-9-]*\.|\[constructor\])?[a-z][a-z0-9-]*$`)
+
+func redactWITSpan(s *Span) {
+	attrs := make(map[string]string, 2)
+	if name := s.Attrs["module"]; len(name) <= 256 && witModule.MatchString(name) {
+		attrs["module"] = name
+	}
+	if name := s.Attrs["function"]; len(name) <= 160 && witFunction.MatchString(name) {
+		attrs["function"] = name
+	}
+	s.Attrs = attrs
+	s.Events = nil
+	s.Component = ""
 }
 
 func isSQLiteSpan(s Span) bool {
@@ -195,8 +238,16 @@ func redactSQLiteSpan(s *Span) {
 	if s.Attrs["code.namespace"] == "spin_factor_sqlite::host" {
 		attrs["code.namespace"] = "spin_factor_sqlite::host"
 	}
+	// Scope describes the resolved connection without identifying a database or instance.
+	if scope := s.Attrs["spin.sqlite.scope"]; scope == "instance" || scope == "shared" {
+		attrs["spin.sqlite.scope"] = scope
+	}
 	s.Attrs = attrs
 	s.Events = nil
+	// Retain the guest/runtime distinction without a guest-supplied label.
+	if s.Scope != "" && s.Scope != "spin" {
+		s.Scope = "other"
+	}
 	// Component may have been copied from an attribute. The enclosing
 	// handler identifies the owning component.
 	s.Component = ""
@@ -272,6 +323,7 @@ func resourceSpansToSpans(rs *tracepb.ResourceSpans, received time.Time) []Span 
 
 	var spans []Span
 	for _, ss := range rs.ScopeSpans {
+		scope := scopeName(ss.GetScope().GetName())
 		for _, s := range ss.Spans {
 			durationNs := int64(0)
 			if s.EndTimeUnixNano > s.StartTimeUnixNano {
@@ -312,12 +364,7 @@ func resourceSpansToSpans(rs *tracepb.ResourceSpans, received time.Time) []Span 
 			// Parse span events (embedded logs from Spin components via tracing::event!).
 			var events []SpanEvent
 			for _, e := range s.Events {
-				ev := SpanEvent{
-					TimeMs: int64(e.TimeUnixNano) / 1_000_000,
-					Name:   e.Name,
-					Attrs:  attrsMap(e.Attributes),
-				}
-				events = append(events, ev)
+				events = append(events, spanEvent(e))
 			}
 
 			// Spans occasionally arrive with a zero/absent or relative (e.g.
@@ -339,6 +386,7 @@ func resourceSpansToSpans(rs *tracepb.ResourceSpans, received time.Time) []Span 
 				ParentID:      parentID,
 				Name:          s.Name,
 				Kind:          spanKind(s.Kind),
+				Scope:         scope,
 				Component:     spanComponent,
 				StartTime:     startTime,
 				Duration:      durationNs / 1_000_000,
@@ -444,15 +492,19 @@ func parseOTLPJSON(data []byte, received time.Time) ([]Span, error) {
 				Attributes []jsonKV `json:"attributes"`
 			} `json:"resource"`
 			ScopeSpans []struct {
+				Scope struct {
+					Name string `json:"name"`
+				} `json:"scope"`
 				Spans []struct {
-					TraceID      string          `json:"traceId"`
-					SpanID       string          `json:"spanId"`
-					ParentSpanID string          `json:"parentSpanId"`
-					Kind         json.RawMessage `json:"kind"`
-					Name         string          `json:"name"`
-					StartTime    string          `json:"startTimeUnixNano"`
-					EndTime      string          `json:"endTimeUnixNano"`
-					Attributes   []jsonKV        `json:"attributes"`
+					TraceID      string            `json:"traceId"`
+					SpanID       string            `json:"spanId"`
+					ParentSpanID string            `json:"parentSpanId"`
+					Kind         json.RawMessage   `json:"kind"`
+					Name         string            `json:"name"`
+					StartTime    string            `json:"startTimeUnixNano"`
+					EndTime      string            `json:"endTimeUnixNano"`
+					Attributes   []jsonKV          `json:"attributes"`
+					Events       []json.RawMessage `json:"events"`
 					Status       struct {
 						Code json.RawMessage `json:"code"`
 					} `json:"status"`
@@ -469,6 +521,7 @@ func parseOTLPJSON(data []byte, received time.Time) ([]Span, error) {
 	for _, rs := range root.ResourceSpans {
 		component := jsonKVString(rs.Resource.Attributes, "service.name")
 		for _, ss := range rs.ScopeSpans {
+			scope := scopeName(ss.Scope.Name)
 			for _, s := range ss.Spans {
 				startNs := parseNano(s.StartTime)
 				endNs := parseNano(s.EndTime)
@@ -506,20 +559,30 @@ func parseOTLPJSON(data []byte, received time.Time) ([]Span, error) {
 					startTime = received
 					timeEstimated = true
 				}
+				// Decode each event separately so a malformed event cannot
+				// discard the surrounding span or the rest of the batch.
+				var events []SpanEvent
+				for _, raw := range s.Events {
+					var event tracepb.Span_Event
+					if err := (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(raw, &event); err == nil {
+						events = append(events, spanEvent(&event))
+					}
+				}
 				spans = append(spans, Span{
 					TraceID:       strings.ToLower(s.TraceID),
 					SpanID:        strings.ToLower(s.SpanID),
 					ParentID:      parentID,
 					Name:          s.Name,
 					Kind:          spanKind(kind),
+					Scope:         scope,
 					Component:     spanComponent,
 					StartTime:     startTime,
 					Duration:      durationNs / 1_000_000,
 					DurationNs:    durationNs,
 					Status:        status,
 					Attrs:         attrs,
+					Events:        events,
 					TimeEstimated: timeEstimated,
-					// JSON format does not include events in this simplified parser.
 				})
 			}
 		}

@@ -29,15 +29,17 @@ spin plugins install --url https://github.com/radu-matei/dash/releases/download/
 
 | View | What you can do |
 | --- | --- |
-| Overview | Switch between the application map and live traffic. Inspect routes, components, Wasm interfaces, service bindings and variables. Restart Spin or rebuild the app. |
+| Overview | Inspect `spin.toml`, components, Wasm interfaces and bindings. Map all traffic or choose **From now** to follow new requests. Restart Spin or rebuild the app. |
 | HTTP Tests | Run individual requests or a suite of `.hurl` files. Inspect responses, assertions and linked traces. |
-| Traces | Search requests, follow calls across components and compare waterfalls. |
+| Traces | Search requests, switch between the waterfall, call map and related logs, or compare traces. |
 | Logs | Filter live output by component or severity and open a related trace. |
 | Metrics | Chart request rates, latency and resource usage by component. |
 | KV Explorer | Browse, create, update and delete keys. Inspect text, JSON or binary values. |
 | SQLite | Browse local tables, follow foreign keys in the schema diagram and run read-only SQL. |
 
 Press **⌘K** or **Ctrl+K** to search by component, route or trace ID.
+
+For apps that emit WASI OpenTelemetry spans, run `spin dashboard -- --experimental-wasi-otel` on Spin versions that require the flag. In **Traces → Map**, select the **Guest spans** row or a host-call category on a component to inspect individual spans.
 Install [Hurl](https://hurl.dev/) to run HTTP tests and [wasm-tools](https://github.com/bytecodealliance/wasm-tools) to inspect Wasm interfaces.
 
 <table>
@@ -72,9 +74,9 @@ Install [Hurl](https://hurl.dev/) to run HTTP tests and [wasm-tools](https://git
 | `--allow-edits` | Off | Allow edits to `spin.toml` and Hurl files |
 | `--bind` | `127.0.0.1` | Listen address for the dashboard and OTLP receiver |
 | `--otel-port` | `4318` | OTLP receiver port |
-| `--otel-forward-to` | Off | Forward original telemetry to a collector URL before local SQLite redaction |
+| `--otel-forward-to` | Off | Forward original telemetry to a collector URL before local redaction |
 
-**Keep the dashboard on loopback.** It has no authentication. Anyone with access can read app data, write KV values, run tests and restart the app even with file edits disabled.
+**Keep the dashboard on loopback.** It has no authentication. Anyone with access can read `spin.toml` and app data, write KV values, run tests and restart the app even with file edits disabled.
 
 ## Build from source
 

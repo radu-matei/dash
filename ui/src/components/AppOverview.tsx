@@ -333,6 +333,7 @@ function DetailPane({
 
         {app && <DependencyConsumers component={c} components={app.components} onSelect={onSelect} />}
         <ComponentCalls calls={history.graphCalls.filter(call => call.component === c.id)}
+          since={history.filtered ? undefined : history.since}
           scope={history.filtered ? 'Calls on this path' : trace ? 'Calls in this trace' : 'Retained calls'} />
 
         {bindingError && <p role="alert" className="text-red-700 text-sm">{bindingError}</p>}
@@ -1033,13 +1034,10 @@ export default function AppOverview() {
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            {canMutate ? (
-              <button className="btn-secondary" onClick={() => setShowEditToml(true)}><FileText size={15} />spin.toml</button>
-            ) : (
-              <span className="hidden sm:inline-flex items-center gap-1.5 text-slate-500 text-xs mr-1" title="Start the dashboard with --allow-edits to edit spin.toml">
-                <Lock size={13} />Manifest locked
-              </span>
-            )}
+            <button className="btn-secondary" onClick={() => setShowEditToml(true)}
+              aria-haspopup="dialog" title={canMutate ? 'Edit spin.toml' : 'View spin.toml (read-only)'}>
+              {canMutate ? <FileText size={15} /> : <Lock size={14} />}spin.toml
+            </button>
             {canMutate && <ActionMenu className="btn-accent text-xs" title="Add a component, variable, or service binding"
               actions={[
                 { icon: Package, label: 'Component', run: () => setShowAddComp(true) },
@@ -1061,9 +1059,9 @@ export default function AppOverview() {
                 aria-label="More restart options" title="More restart options"
                 actions={[{ icon: Hammer, label: 'Build & Restart', run: () => restart(true) }]} />
             </div>
-            <button className="btn-primary" onClick={() => setSummary(agentSnapshot(app, history.mapCalls, history.current, trace, runtime.spans, history.filtered,
+            <button className="btn-primary" onClick={() => setSummary(agentSnapshot(app, history.mapCalls, history.live ? undefined : history.current, trace, runtime.spans, history.filtered || !!history.since,
                 { origin: window.location.origin, focus: history.focus, path: history.path }))}
-              title="Preview application context for a coding agent">
+              title="Preview Spin app details and dashboard API commands for a coding agent">
               <ClipboardList size={15} />Agent context
             </button>
           </div>
@@ -1174,6 +1172,7 @@ export default function AppOverview() {
       )}
       {showEditToml && (
         <EditSpinTomlModal
+          canEdit={canMutate}
           onClose={() => setShowEditToml(false)}
           onSaved={() => { refresh(); }}
         />

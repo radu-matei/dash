@@ -166,3 +166,17 @@ test('a shared service has room for a dozen distinct arrowheads', () => {
   assert.equal(arrivals.length, 12)
   for (let i = 1; i < arrivals.length; i++) assert.ok(arrivals[i] - arrivals[i - 1] >= 10)
 })
+
+test('expanded trace activity reserves space for the rows and preserves arrow destinations', () => {
+  const expanded = { ...graph, nodes: graph.nodes.map(n => n.name === 'orders' ? { ...n, hostRows: 6 } : n) }
+  for (const [vertical, compact] of [[false, false], [false, true], [true, false]]) {
+    const { nodes, edges } = positionGraph(expanded, vertical, compact)
+    const owner = nodes.find(n => n.name === 'orders')
+    assert.ok(owner.height >= 80 + 6 * 32)
+    for (const card of nodes.filter(n => n !== owner)) {
+      assert.ok(Math.abs(card.x - owner.x) >= (card.width + owner.width) / 2 ||
+        Math.abs(card.y - owner.y) >= (card.height + owner.height) / 2, 'row overlaps ' + card.name)
+    }
+    for (const edge of edges) checkArrival(pathPoints(edge.path), nodes.find(n => n.id === edge.to), edge.to)
+  }
+})

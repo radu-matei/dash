@@ -1,50 +1,33 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertCircle, ArrowLeft, ChevronDown, ChevronRight, ChevronUp, ChevronsDownUp,
   ChevronsUpDown, Cpu,
 } from 'lucide-react'
 import type { TraceGroup, SpanNode } from './types'
 import {
-  buildTree, flattenTree, focusCall, handlerOrdinals, matchesSpan, spanComponent, spanFailed, descendantCount,
-  fmtDuration, fmtTime, startDeltaMs, httpUrlFromAttrs, httpPathFromAttrs, EXEC_WASM_PREFIX,
+  buildTree, flattenTree, waterfallRows, focusCall, handlerOrdinals, matchesSpan, waterfallComponents, spanFailed, descendantCount,
+  fmtDuration, fmtTime, startDeltaMs, httpUrlFromAttrs, httpPathFromAttrs, isGuestSpan, isHandlerSpan,
 } from './traceUtils'
 import { SearchField } from '../Workspace'
 import SpanDetail from './SpanDetail'
 
 const INDENT = 14
-const MAX_INDENTS = 8
+const HANDLER_INDENT = 17
 const NAME_COLUMN = 'w-1/2 md:w-[clamp(16rem,44%,34rem)] shrink-0'
 const DURATION_COLUMN = 'w-16 md:w-20 shrink-0 pl-1 pr-2 md:pr-3 text-right'
 const TICKS = [0, 25, 50, 75, 100]
 
-interface Row {
-  node: SpanNode
-  /** One vertical tree guide for each visible ancestor with more siblings. */
-  guides: boolean[]
-}
-
-function annotate(nodes: SpanNode[], collapsed: Set<string>): Row[] {
-  const out: Row[] = []
-  function visit(node: SpanNode, guides: boolean[]) {
-    out.push({ node, guides })
-    if (!collapsed.has(node.span.spanId)) {
-      node.children.forEach((child, i) => {
-        visit(child, [...guides, i < node.children.length - 1].slice(-MAX_INDENTS))
-      })
-    }
-  }
-  nodes.forEach(root => visit(root, []))
-  return out
-}
-
-function Guides({ guides }: { guides: boolean[] }) {
+function Guides({ guides, handlersOnly }: { guides: boolean[]; handlersOnly: boolean }) {
+  // Line up with the parent CPU icon when the collapse button is hidden.
+  const offset = handlersOnly ? 18 : 21
+  const indent = handlersOnly ? HANDLER_INDENT : INDENT
   return guides.map((continues, i) => {
     const branch = i === guides.length - 1
     if (!continues && !branch) return null
     return (
       <span
         key={i} className="absolute top-0 border-l border-slate-200"
-        style={{ left: 21 + i * INDENT, height: continues ? '100%' : '50%' }}
+        style={{ left: offset + i * indent, height: continues ? '100%' : '50%' }}
       >
         {branch && <span className="absolute right-0 w-2 h-px bg-slate-200 translate-x-full" style={{ top: continues ? '50%' : '100%' }} />}
       </span>
@@ -58,13 +41,14 @@ function SpanName({ node, component, color, ordinal, open }: {
   const { span, request } = node
   const attrs = span.attrs ?? {}
   const handler = !!request
+  const guest = isGuestSpan(span) && !!component
   const method = request?.method ?? attrs['http.request.method'] ?? attrs['http.method']
   const status = attrs['http.response.status_code'] ?? attrs['http.status_code']
   const path = handler ? request.path : httpPathFromAttrs(attrs)
   const url = httpUrlFromAttrs(attrs)
   const call = handler && path ? [method, path].filter(Boolean).join(' ') : ''
   const name = handler ? call || component
-    : method && path && !span.parentId ? method + ' ' + path : span.name
+    : !isGuestSpan(span) && method && path && !span.parentId ? method + ' ' + path : span.name
   const extra = !handler && url && !name?.includes(url) ? url : ''
   const failed = spanFailed(span)
   return (
@@ -76,6 +60,8 @@ function SpanName({ node, component, color, ordinal, open }: {
       {failed ? <AlertCircle aria-label="Error" className="w-3.5 h-3.5 text-red-600 shrink-0" />
        : handler ? <Cpu className="w-3.5 h-3.5 shrink-0" style={{ color }} />
        : <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: color }} />}
+      {guest && <span className="badge-purple badge-sm shrink-0 font-sans"
+        title="A different instrumentation scope under a Spin handler suggests guest code.">Guest</span>}
       <span className={`truncate ${failed ? 'text-red-700' : 'text-spin-oxfordblue'} ${handler ? 'font-semibold' : ''} ${method && method === name ? 'shrink-0' : ''}`}>
         {name}
       </span>
@@ -90,9 +76,10 @@ function SpanName({ node, component, color, ordinal, open }: {
 }
 
 export default function Waterfall({
-  trace, colorMap, selectedSpanId, onSelectSpan,
+  trace, visible, colorMap, selectedSpanId, onSelectSpan,
 }: {
   trace: TraceGroup
+  visible: boolean
   colorMap: Map<string, string>
   selectedSpanId: string | null
   onSelectSpan: (id: string | null) => void
@@ -105,6 +92,7 @@ export default function Waterfall({
   const [activeMatchIdx, setActiveMatchIdx] = useState(0)
   const rowRefs = useRef<Map<string, HTMLDivElement>>(new Map())
   const viewport = useRef<HTMLDivElement>(null)
+  const scrollTop = useRef(0)
   const columnHeader = useRef<HTMLDivElement>(null)
   // Scroll within the waterfall only. scrollIntoView would also move the
   // containing dashboard, hiding the page controls and navigation.
@@ -124,7 +112,7 @@ export default function Waterfall({
   const focus = useMemo(() => focusRoot ? focusCall(focusRoot) : null, [focusRoot])
   const nodes = focus?.nodes ?? allFlat
   const handlers = useMemo(() => nodes
-    .filter(n => n.span.name.startsWith(EXEC_WASM_PREFIX))
+    .filter(n => isHandlerSpan(n.span))
     .sort((a, b) => startDeltaMs(a.span.startTime, b.span.startTime)), [nodes])
   const ordinals = useMemo(() => handlersOnly ? handlerOrdinals(handlers) : null, [handlersOnly, handlers])
   const failures = useMemo(() => trace.spans.filter(spanFailed), [trace.spans])
@@ -132,10 +120,9 @@ export default function Waterfall({
 
   // Search all branches, including collapsed children. Restore the user's
   // collapse state when search is cleared.
-  const rows = useMemo(() => handlersOnly
-    ? handlers.map(node => ({ node, guides: [] }))
-    : annotate(focusRoot ? [focusRoot] : tree, spanSearch ? new Set() : collapsed),
-  [handlersOnly, handlers, tree, focusRoot, spanSearch, collapsed])
+  const rows = useMemo(() => waterfallRows(
+    focusRoot ? [focusRoot] : tree, handlersOnly, spanSearch ? undefined : collapsed,
+  ), [handlersOnly, tree, focusRoot, spanSearch, collapsed])
 
   // Follow a deep link even if the span arrives late. Reveal only its ancestor
   // chain, keeping unrelated collapsed branches and subsequent scroll intact.
@@ -143,7 +130,7 @@ export default function Waterfall({
     const node = allFlat.find(n => n.span.spanId === id)
     if (!node) return
     if (!nodes.includes(node)) setFocusId(null)
-    if (!node.span.name.startsWith(EXEC_WASM_PREFIX)) setHandlersOnly(false)
+    if (!isHandlerSpan(node.span)) setHandlersOnly(false)
     if (collapsed.size) {
       const byId = new Map(allFlat.map(n => [n.span.spanId, n.span.parentId]))
       const next = new Set(collapsed)
@@ -153,13 +140,17 @@ export default function Waterfall({
   }
   const selectedPresent = !!selectedSpanId && allFlat.some(n => n.span.spanId === selectedSpanId)
   const selectedVisible = selectedPresent && rows.some(r => r.node.span.spanId === selectedSpanId)
-  useEffect(() => {
+  useLayoutEffect(() => {
+    if (!visible) return
     setCompactId(null)
     if (selectedSpanId && selectedPresent && !selectedVisible) showSpan(selectedSpanId)
-  }, [selectedSpanId, selectedPresent])
+  }, [visible, selectedSpanId, selectedPresent])
   useEffect(() => {
-    if (selectedSpanId && selectedVisible) reveal(selectedSpanId)
-  }, [selectedSpanId, selectedVisible, focusId])
+    if (visible && viewport.current) viewport.current.scrollTop = scrollTop.current
+  }, [visible])
+  useEffect(() => {
+    if (visible && selectedSpanId && selectedVisible) reveal(selectedSpanId)
+  }, [visible, selectedSpanId, selectedVisible, focusId])
 
   function jumpToFailure(direction: -1 | 0 | 1) {
     const base = failureIndex < 0 && direction < 0 ? 0 : failureIndex
@@ -203,18 +194,8 @@ export default function Waterfall({
     if (activeId) reveal(activeId)
   }, [activeId])
 
-  // The flat tree is parent-first, so unnamed children can inherit their
-  // component directly from their parent, even through multiple levels.
-  const components = useMemo(() => {
-    const mapping = new Map<string, string>()
-    for (const { span } of allFlat) {
-      const explicit = spanComponent(span)
-      const inherited = span.parentId ? mapping.get(span.parentId) : trace.clientRoot ? undefined : trace.component
-      const component = explicit && (explicit !== 'spin' || span.name.startsWith(EXEC_WASM_PREFIX) || span.attrs?.component_id) ? explicit : inherited
-      if (component) mapping.set(span.spanId, component)
-    }
-    return mapping
-  }, [allFlat, trace.component, trace.clientRoot])
+  const components = useMemo(() => waterfallComponents(allFlat, trace.clientRoot ? undefined : trace.component),
+    [allFlat, trace.component, trace.clientRoot])
 
   const parents = useMemo(() => new Set(nodes.filter(n => n.children.length).map(n => n.span.spanId)), [nodes])
   function toggleCollapse(spanId: string) {
@@ -224,6 +205,9 @@ export default function Waterfall({
     setCollapsed(next)
   }
 
+  // Keep the search, folded branches and handler filter between tabs,
+  // without rendering hundreds of offscreen span rows on the map.
+  if (!visible) return null
   const origin = focus?.origin ?? trace.spans[0].startTime
   const durMs = focus?.durationMs ?? trace.durationMs
   const depth = Math.max(...allFlat.map(n => n.depth), 0) + 1
@@ -291,7 +275,7 @@ export default function Waterfall({
           <button
             onClick={() => { setHandlersOnly(!handlersOnly); setActiveMatchIdx(0) }}
             aria-pressed={handlersOnly}
-            title="Show component handlers in start order on the current time scale"
+            title="Show component handlers nested under their callers"
             className="btn-secondary trace-filter text-xs px-2"
           >
             <Cpu className="w-3.5 h-3.5 max-sm:hidden" /> Handlers only · {handlers.length}
@@ -310,7 +294,7 @@ export default function Waterfall({
         <div className="trace-find">
           <SearchField
             label="Find span" placeholder="Find span…" value={spanSearch}
-            title="Press Enter for the next match or Shift + Enter for the previous one"
+            title="Search spans, scopes, attributes and events. Press Enter for the next match or Shift + Enter for the previous one."
             onChange={value => { setSpanSearch(value); setActiveMatchIdx(0) }}
             onKeyDown={e => {
               if (e.key === 'Enter' && !e.nativeEvent.isComposing && matches.size) {
@@ -328,7 +312,7 @@ export default function Waterfall({
           </>}
         </div>
       </div>
-      <div ref={viewport} className="flex-1 min-h-32 overflow-auto">
+      <div ref={viewport} onScroll={e => { scrollTop.current = e.currentTarget.scrollTop }} className="flex-1 min-h-32 overflow-auto">
         <div className="min-w-[16rem] md:min-w-[30rem]">
           <div ref={columnHeader} className="trace-table-head flex items-center">
             <div className={`${NAME_COLUMN} px-4`}>{handlersOnly ? 'Handler' : 'Span'}</div>
@@ -364,8 +348,13 @@ export default function Waterfall({
                   data-selected={selected}
                   data-match={activeId === span.spanId ? 'current' : matches.has(span.spanId) ? 'other' : undefined}
                 >
-                  <div className={`${NAME_COLUMN} flex items-center gap-1 pr-2 overflow-hidden relative max-md:!pl-1`} style={{ paddingLeft: 11 + guides.length * INDENT }}>
-                    <span className="hidden md:contents"><Guides guides={guides} /></span>
+                  <div
+                    className={`${NAME_COLUMN} flex items-center gap-1 pr-2 overflow-hidden relative ${handlersOnly ? 'max-md:[--handler-indent:7px]' : 'max-md:!pl-1'}`}
+                    style={{ paddingLeft: handlersOnly
+                      ? `calc(11px + ${guides.length} * var(--handler-indent, ${HANDLER_INDENT}px))`
+                      : 11 + guides.length * INDENT }}
+                  >
+                    <span className="hidden md:contents"><Guides guides={guides} handlersOnly={handlersOnly} /></span>
                     {hasChildren ? (
                       <button
                         className="shrink-0 w-5 h-7 text-[var(--muted)] hover:text-spin-oxfordblue flex items-center justify-center"

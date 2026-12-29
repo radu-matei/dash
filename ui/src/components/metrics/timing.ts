@@ -1,4 +1,4 @@
-import { EXEC_WASM_PREFIX, groupTraces, spanComponent } from '../traces/traceUtils'
+import { isHandlerSpan, groupTraces, spanComponent } from '../traces/traceUtils'
 
 type Trace = ReturnType<typeof groupTraces>[number]
 
@@ -40,7 +40,7 @@ function handlers(traces: Trace[], component: string) {
   const times = new Map<string, number[]>()
   for (const trace of traces) {
     for (const span of trace.spans) {
-      if (!span.name?.startsWith(EXEC_WASM_PREFIX)) continue
+      if (!isHandlerSpan(span)) continue
       const name = spanComponent(span)
       if (!name || name === 'dash-kv-explorer' || (component && component !== name)) continue
       if (!times.has(name)) times.set(name, [])

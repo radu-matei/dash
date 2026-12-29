@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
-"""Build the four examples, run their Hurl tests through Dash, and serve them locally."""
+"""Build the examples, run their Hurl tests through Dash, and serve them locally."""
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
-import secrets
 import shutil
 import signal
 import socket
@@ -21,19 +19,16 @@ DASH = HERE.parent / "dashboard"
 HOST = "127.0.0.1"
 # Directory, test, dashboard page, guest path, build flags. Each uses two ports.
 APPS = [
-    ("reuse", "quotes", "/app?view=traffic", "/coffee", []),
     ("composition", "checkout", "/app?component=checkout&panel=dependencies", "/3", ["--skip-generate-wits"]),
     ("targets", "quotes", "/app?component=pricing&panel=targets", "/tea", ["--skip-target-checks"]),
     ("orders", "orders", "/app?view=traffic", "/orders", ["--skip-generate-wits", "--skip-target-checks"]),
 ]
-REUSE = ["--max-instance-reuse-count", "8", "--max-instance-concurrent-reuse-count", "4",
-         "--idle-instance-timeout", "12s"]
+PORT_COUNT = 2 * len(APPS)
 
 
-def request(url, data=None, **headers):
+def request(url, data=None):
     body = json.dumps(data).encode() if data is not None else None
-    if body:
-        headers["Content-Type"] = "application/json"
+    headers = {"Content-Type": "application/json"} if body else {}
     with urlopen(Request(url, body, headers), timeout=20) as response:
         return json.load(response)
 
@@ -68,29 +63,6 @@ def handlers(dash, trace):
         return spans
 
 
-def overlap(guest, dash):
-    # Coffee pauses before calling pricing, so tea can finish first.
-    traces = {item: secrets.token_hex(16) for item in ("coffee", "tea")}
-    with ThreadPoolExecutor(2) as pool:
-        calls = {}
-        for item, trace in traces.items():
-            parent = f"00-{trace}-{secrets.token_hex(8)}-01"
-            calls[item] = pool.submit(request, f"{guest}/{item}", traceparent=parent)
-            if item == "coffee":
-                time.sleep(0.025)
-        for item, call in calls.items():
-            if call.result()["item"] != item:
-                raise RuntimeError(f"Unexpected response for /{item}")
-    print("  Concurrent handlers at tea start:", calls["tea"].result()["activeAtStart"])
-
-    # Spin may export the internal pricing call separately. Never pair by time.
-    for item, trace in traces.items():
-        spans = wait_for(lambda: handlers(dash, trace), f"/{item} trace {trace}")
-        paths = {v for s in spans for k, v in s.get("attrs", {}).items() if k in ("url.path", "url.full")}
-        if "/" + item not in paths or any(not p.endswith("/" + item) for p in paths):
-            raise RuntimeError(f"Wrong request in /{item} trace {trace}: {paths}")
-
-
 def run_test(name, test, dash):
     result = request(dash + "/api/hurl-run", {"path": f"tests/{test}.hurl"})
     if not result["success"]:
@@ -100,11 +72,9 @@ def run_test(name, test, dash):
     print(f"  Hurl passed  {dash}/traces?trace={trace}", flush=True)
 
 
-def verify(name, test, app, guest, dash):
+def verify(name, test, app, dash):
     run_test(name, test, dash)
-    if name == "reuse":
-        overlap(guest, dash)
-    elif name == "composition":
+    if name == "composition":
         shape = request(dash + "/api/wasm?component=checkout&dependency=shop%3Acart%2Fpricing")
         exports = {item["name"] for item in shape["exports"]}
         if shape["status"] != "tool-unavailable" and "shop:cart/pricing" not in exports:
@@ -124,14 +94,15 @@ def verify(name, test, app, guest, dash):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="stop after verification")
-    parser.add_argument("--base-port", type=int, default=19300, help="first of eight consecutive ports")
+    parser.add_argument("--base-port", type=int, default=19300, help=f"first of {PORT_COUNT} consecutive ports")
     args = parser.parse_args()
     spin = shutil.which(os.environ.get("SPIN_BIN_PATH") or "spin")
     if not spin or not DASH.is_file() or not shutil.which("hurl"):
         parser.error("Build ./dashboard and install Spin and Hurl first.")
-    if not 1 <= args.base_port <= 65528:
-        parser.error("Choose a base port between 1 and 65528.")
-    for port in range(args.base_port, args.base_port + 8):
+    max_base = 65536 - PORT_COUNT
+    if not 1 <= args.base_port <= max_base:
+        parser.error(f"Choose a base port between 1 and {max_base}.")
+    for port in range(args.base_port, args.base_port + PORT_COUNT):
         with socket.socket() as sock:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
@@ -152,14 +123,14 @@ def main():
             guest, dash = f"http://{HOST}:{port}", f"http://{HOST}:{port + 1}"
             command = [DASH, "--no-open", "--bind", HOST, "--port", str(port + 1),
                        "--otel-port", "0", "--", "--listen", f"{HOST}:{port}"]
-            child = subprocess.Popen(command + (REUSE if name == "reuse" else []),
-                                     cwd=HERE / name, stdout=subprocess.DEVNULL, start_new_session=True)
+            child = subprocess.Popen(command, cwd=HERE / name,
+                                     stdout=subprocess.DEVNULL, start_new_session=True)
             children.append(child)
             app = wait_for(lambda: ready(child, dash), name)
             print(f"{name}  {dash}{page}  {guest}{path}", flush=True)
-            verify(name, test, app, guest, dash)
+            verify(name, test, app, dash)
         if not args.check:
-            print("Press Ctrl+C to stop all four previews.", flush=True)
+            print("Press Ctrl+C to stop all previews.", flush=True)
             while all(child.poll() is None for child in children):
                 time.sleep(1)
             raise RuntimeError("A dashboard exited unexpectedly")

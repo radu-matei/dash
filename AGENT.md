@@ -6,7 +6,24 @@ This project is a dedicated local developer dashboard for the Spin framework. It
 
 **CRITICAL CONSTRAINT:** This must be built as a standalone **Spin Plugin**. It requires ZERO changes to the upstream Spin binary or the user's application code.
 
-## 2. Architecture Diagram
+## 2. Dashboard design principles
+
+Keep Dash independent of Spin. Work in the dashboard checkout. Read runtime sources to verify telemetry when needed. Never patch Spin, enable verbose tracing by default, or require extra guest instrumentation for a dashboard feature.
+
+| View | Question | Evidence |
+| --- | --- | --- |
+| Structure | What can this app do? | Manifest declarations, dependencies, triggers and bindings. Keep the variable reference with its service. |
+| Overview → Traffic | What crossed a component or service boundary? | Recorded handlers and observed shared or external services. Count component calls separately from traces and service operations. |
+| Traces → Map | What happened in this trace? | The same call graph, with guest spans and optional host calls grouped on their owning component. |
+| Waterfall | In what order, and for how long? | All retained spans with parentage, timing and failures. Preserve hierarchy when filtering to handlers. |
+
+* Follow parent IDs within a single trace to the nearest recorded handler. Keep repeated calls distinct. A mount, permission or Wasm import alone never proves use. Leave missing parents unresolved.
+* Recognize new host interfaces by their recorded boundaries. Use built-in mappings for friendlier groups. Keep an unknown operation inspectable without inventing a service or copying arguments. Count an import wrapper and its instrumented implementation once.
+* Spin uses the `spin` instrumentation scope. A different scope under a handler suggests guest instrumentation, including WASI OTel. A host call can be nested under a guest span. Keep standalone spans in the waterfall. Never attach them by timestamp or service name.
+* Show shared SQLite only when the binding is unambiguous. Instance SQLite belongs on the component. Use explicit connection scope for private attribution. Preserve redaction of SQL, database identifiers, values, file paths and arguments. Drop WIT argument and result events before local storage and streaming. Keep raw telemetry out of agent summaries.
+* Keep the diagram steady during polling and selection. Dim unrelated paths. Reveal local activity on the component and surface failures even with layers off. Link each operation to its exact waterfall span. Summed durations can overlap.
+* **All traffic** includes retained and incoming calls. **From now** starts a local window without deleting history. **Isolate next trace** waits for one matching trace and can be canceled. Pause and resume live feeds. Offer playback only within one trace. Play highlights recorded handlers in start order and never resends requests.
+* Use shared controls, accessible labels and predictable focus, Escape and outside-click behavior. Check compact screens, large graphs, repeated calls, missing spans and keyboard navigation. Keep agent context API-first, with read-only examples and explicit IDs.
 
 ## 3. Tech Stack
 

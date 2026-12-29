@@ -10,10 +10,12 @@ type Trigger = Pick<ComponentPropsWithoutRef<'button'>, 'id' | 'aria-label' | 'a
 type Value = string | number
 interface Item {
   label: string
+  description?: string
   icon?: LucideIcon
   prefix?: ReactNode
   suffix?: ReactNode
   disabled?: boolean
+  divider?: boolean
   title?: string
 }
 
@@ -130,20 +132,20 @@ function Popup({ items, selected, children, onPick, className = '', disabled, ..
         <div ref={refs.setFloating} className="dropdown-panel" style={floatingStyles}
           aria-label={trigger['aria-label']} aria-labelledby={trigger.id}
           {...getFloatingProps({ onKeyDown: confirm })}>
-          {items.map(({ label, icon: Icon, disabled, title, prefix, suffix }, index) => {
+          {items.map(({ label, description, icon: Icon, disabled, divider, title, prefix, suffix }, index) => {
             const checked = index === selected
             return <button key={index} ref={element => {
               list.current[index] = element
               labels.current[index] = element && !disabled ? label : null
             }} type="button" className="dropdown-item" title={title} disabled={disabled}
-              tabIndex={active === index ? 0 : -1} data-active={active === index}
+              tabIndex={active === index ? 0 : -1} data-active={active === index} data-divider={divider}
               {...getItemProps({
                 ...(menu ? { role: 'menuitem' } : { selected: checked, active: active === index }),
                 onClick: () => pick(index),
               })}>
               {Icon && <Icon aria-hidden="true" size={15} />}
               {prefix}
-              <span className="dropdown-label">{label}</span>
+              <span className="dropdown-label">{label}{description && <small>{description}</small>}</span>
               {suffix}
               {checked && <Check size={15} aria-hidden="true" />}
             </button>

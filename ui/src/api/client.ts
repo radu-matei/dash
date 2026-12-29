@@ -174,6 +174,8 @@ export function subscribeToLogs(
 // ── Traces ────────────────────────────────────────────────────────────────────
 
 export interface Span {
+  /** OTLP instrumentation scope name, if supplied by the exporter. */
+  scope?: string
   kind?: 'internal' | 'server' | 'client' | 'producer' | 'consumer'
   traceId: string
   spanId: string

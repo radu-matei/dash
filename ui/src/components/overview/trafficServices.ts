@@ -1,5 +1,5 @@
 import type { AppInfo, ComponentInfo, Span } from '../../api/client'
-import { EXEC_WASM_PREFIX, isHttpClientSpan, spanComponent, spanFailed, startDeltaMs } from '../traces/traceUtils'
+import { isGuestSpan, isHandlerSpan, isHttpClientSpan, spanComponent, spanFailed, startDeltaMs } from '../traces/traceUtils'
 import { componentNode, connectionKey, internalComponent, outboundHost, type Connection, type MapNode } from './model'
 
 const labels = {
@@ -29,26 +29,26 @@ export interface ServiceOperation {
   failed: boolean
 }
 
-const spanKey = (s: Span) => s.traceId + '/' + s.spanId
+export const spanKey = (s: Span) => s.traceId + '/' + s.spanId
 
 // Use the nearest enclosing Spin handler, even through intermediate spans.
-function owner(span: Span, index: Map<string, Span>) {
+export function handlerOwner(span: Span, index: Map<string, Span>) {
   const seen = new Set([span.spanId])
   let parent = span.parentId
   while (parent && !seen.has(parent)) {
     seen.add(parent)
     const p = index.get(span.traceId + '/' + parent)
     if (!p) break
-    if (p.name.startsWith(EXEC_WASM_PREFIX)) {
+    if (isHandlerSpan(p)) {
       return { component: spanComponent(p), handlerKey: spanKey(p) }
     }
     parent = p.parentId
   }
 }
 
-function kindOf(s: Span): ServiceKind | undefined {
+export function serviceKind(s: Span): ServiceKind | undefined {
   const a = s.attrs ?? {}
-  if (s.name.startsWith(EXEC_WASM_PREFIX)) return
+  if (isGuestSpan(s) || isHandlerSpan(s)) return
   if (/^(spin_key_value|wasi_key_value(_cas)?)\./.test(s.name)) return 'kv'
   if (s.name.startsWith('spin_llm.')) return 'llm'
   if (s.name.startsWith('spin_outbound_mqtt.')) return 'mqtt'
@@ -116,7 +116,16 @@ function httpService(s: Span, c: ComponentInfo, app: AppInfo): Service | undefin
 function sqliteBinding(s: Span, c: ComponentInfo) {
   if (!s.name.startsWith('spin_sqlite.') && s.attrs?.['code.namespace'] !== 'spin_factor_sqlite::host') return
   if (s.name === 'spin_sqlite.open' && spanFailed(s)) return
-  if (c.sqliteDatabases?.length === 1) return c.sqliteDatabases[0]
+  // Stateful Spin reserves instance-db. A mixed component can identify
+  // a single shared binding only when the connection reported its scope.
+  const scope = s.attrs?.['spin.sqlite.scope']
+  const databases = c.sqliteDatabases ?? []
+  if (scope === 'shared') {
+    const shared = databases.filter(name => name !== 'instance-db')
+    if (shared.length === 1) return shared[0]
+  } else if (scope == null && databases.length === 1 && databases[0] !== 'instance-db') {
+    return databases[0]
+  }
 }
 
 function bindingOf(s: Span, kind: ServiceKind, c: ComponentInfo) {
@@ -144,9 +153,9 @@ export function serviceOperations(spans: Span[], app: AppInfo): ServiceOperation
   const index = new Map(spans.map(s => [spanKey(s), s]))
   const operations: ServiceOperation[] = []
   for (const s of index.values()) {
-    const kind = kindOf(s)
+    const kind = serviceKind(s)
     if (!kind) continue
-    const source = owner(s, index)
+    const source = handlerOwner(s, index)
     if (!source || source.component === 'dash-kv-explorer') continue
     const component = components.get(source.component)
     if (!component) continue

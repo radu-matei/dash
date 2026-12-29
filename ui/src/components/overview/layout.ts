@@ -2,7 +2,10 @@ import dagre from '@dagrejs/dagre'
 import { orderMap } from './mapOrder'
 import { connectionKey, type applicationGraph } from './model'
 
-// Geometry depends on the manifest, not on polling or which call is selected.
+// Reserve the same row height in the stacked mobile layout and Dagre.
+const extraHeight = (rows = 0) => rows * 32
+
+// Only topology and visible layers affect geometry. Selecting a call never moves a card.
 export function positionGraph(graph: ReturnType<typeof applicationGraph>, vertical: boolean, compact = false) {
   if (!graph.nodes.length) return { nodes: [], edges: [], width: 1, height: 1 }
   const g = new dagre.graphlib.Graph()
@@ -32,7 +35,7 @@ export function positionGraph(graph: ReturnType<typeof applicationGraph>, vertic
     // loop travels along its right edge so it stays clear of incoming calls.
     const inset = self.has(n.id) ? 52 : 0
     const component = n.selection.kind === 'component'
-    const width = n.hostRefs?.length ? (compact ? 212 : 242) : compact
+    const width = n.hostRows ? (compact ? 228 : 244) : n.hostRefs?.length ? (compact ? 212 : 242) : compact
       ? (component ? 182 : 168)
       : (component ? 210 : 196)
     // Give busy callers and shared destinations room for 10px arrowheads.
@@ -41,7 +44,7 @@ export function positionGraph(graph: ReturnType<typeof applicationGraph>, vertic
     const portHeight = vertical ? 0 : 2 * portMargin + 10 * (Math.min(count, 14) - 1)
     g.setNode(n.id, {
       width: width + (vertical ? inset : 0),
-      height: Math.max(dense ? (component ? 80 : 70) : component ? 84 : 76, portHeight) + (vertical ? 0 : inset),
+      height: Math.max(dense ? (component ? 80 : 70) : component ? 84 : 76, portHeight) + extraHeight(n.hostRows) + (vertical ? 0 : inset),
     })
   }
   for (const { from, to } of graph.edges) {
@@ -69,7 +72,7 @@ export function positionGraph(graph: ReturnType<typeof applicationGraph>, vertic
     let top = 18
     for (const n of nodes) {
       n.width = 242
-      n.height = n.selection.kind === 'component' ? 84 : 66
+      n.height = n.selection.kind === 'component' ? 84 + extraHeight(n.hostRows) : 66
       n.x = 172
       n.y = top + n.height / 2
       top += n.height + 30

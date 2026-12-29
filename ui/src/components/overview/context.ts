@@ -50,7 +50,7 @@ export function agentSnapshot(app: AppInfo, calls: Invocation[],
     }
   })
   return {
-    application: safeName(app.name), status: app.status,
+    application: safeName(app.name), status: app.status, guide,
     scope: trace ? 'trace' : 'application', focus, filtered, handlers: calls.length,
     failedHandlers: calls.filter(c => c.failed).length,
     trace: id ? {
@@ -70,7 +70,7 @@ export function agentSnapshot(app: AppInfo, calls: Invocation[],
       } : undefined,
       matchingHandlers: related.length, handlers,
     } : undefined,
-    components, guide,
+    components,
   }
 }
 
@@ -79,9 +79,10 @@ export type AgentSnapshot = ReturnType<typeof agentSnapshot>
 export function formatBrief(data: AgentSnapshot) {
   const { trace, components, guide } = data
   const lines = [`Spin application ${data.application} (${data.status})`,
-    guide.purpose, guide.dashboard ? 'Dashboard ' + guide.dashboard : 'Use the local dashboard origin for the paths below.',
-    guide.handling, '', ...(data.focus ? ['Focused component ' + data.focus] : []),
-    `${data.filtered ? 'Matching' : 'Retained'} handlers: ${data.handlers} (${data.failedHandlers} failed)${data.scope === 'trace' ? ' in this trace' : ''}`]
+    guide.purpose, guide.handling, '', guide.shell, ...guide.commands, '', 'Investigating a Spin app']
+  guide.steps.forEach((step, i) => lines.push(`${i + 1}. ${step}`))
+  lines.push('', 'Snapshot', ...(data.focus ? ['Focused component ' + data.focus] : []),
+    `${data.filtered ? 'Matching' : 'Retained'} handlers: ${data.handlers} (${data.failedHandlers} failed)${data.scope === 'trace' ? ' in this trace' : ''}`)
   if (trace) {
     lines.push('', 'Trace ID ' + trace.traceId)
     if (trace.selectedSpanId) lines.push('Selected span ' + trace.selectedSpanId)
@@ -95,13 +96,6 @@ export function formatBrief(data: AgentSnapshot) {
       lines.push(`Failed spans ${trace.failedSpanCount}`)
       for (const e of trace.firstErrors) lines.push(`- ${e.component ?? 'Span'} · ${fmtDuration(e.durationMs)} ${e.spanId ?? ''}`)
     }
-    if (trace.handlers.length) {
-      lines.push('', `Handler start order (${trace.handlers.length} of ${trace.matchingHandlers})`)
-      for (const h of trace.handlers) {
-        const mark = h.spanId && h.spanId === trace.selectedSpanId ? ' ← selected' : ''
-        lines.push(`${h.order}. ${h.caller ? h.caller + ' → ' : ''}${h.component} · ${fmtDuration(h.durationMs)}${h.status ? ' · HTTP ' + h.status : ''}${h.failed ? ' · failed' : ''}${mark}`)
-      }
-    }
   }
   lines.push('', 'Components')
   for (const c of components) {
@@ -113,12 +107,5 @@ export function formatBrief(data: AgentSnapshot) {
     if (c.sqliteDatabases) fields.push(`${c.sqliteDatabases} SQLite binding${c.sqliteDatabases === 1 ? '' : 's'}`)
     lines.push('- ' + fields.join(' · '))
   }
-  lines.push('', 'How to investigate in Spin Dashboard')
-  guide.steps.forEach((step, i) => lines.push(`${i + 1}. ${step}`))
-  lines.push('', 'Open in the dashboard')
-  for (const [label, path] of Object.entries(guide.links)) {
-    if (path) lines.push('- ' + label[0].toUpperCase() + label.slice(1) + '  ' + path)
-  }
-  lines.push('', guide.shell, ...guide.commands)
   return lines.join('\n')
 }
