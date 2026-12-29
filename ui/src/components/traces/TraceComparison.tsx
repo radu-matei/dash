@@ -1,77 +1,13 @@
 import { useMemo } from 'react'
-import type { TraceGroup } from './types'
-import type { SpanNode } from './types'
-import { buildTree, flattenTree, fmtDuration, fmtTime, EXEC_WASM_PREFIX, spanComponent } from './traceUtils'
 import { AlertCircle, Cpu } from 'lucide-react'
-
-interface MatchedRow {
-  nameA: string
-  nameB: string
-  durationA: number
-  durationB: number
-  delta: number
-  depth: number
-  isError: boolean
-  component?: string
-}
-
-function matchSpanTrees(treeA: SpanNode[], treeB: SpanNode[]): MatchedRow[] {
-  const rows: MatchedRow[] = []
-
-  const flatA = flattenTree(treeA)
-  const flatB = flattenTree(treeB)
-
-  // Build name→span lookup for B at each depth
-  const bByNameDepth = new Map<string, SpanNode>()
-  for (const n of flatB) {
-    bByNameDepth.set(`${n.depth}:${n.span.name}`, n)
-  }
-
-  for (const nodeA of flatA) {
-    const key = `${nodeA.depth}:${nodeA.span.name}`
-    const nodeB = bByNameDepth.get(key)
-    const durA = nodeA.span.durationMs
-    const durB = nodeB?.span.durationMs ?? 0
-    rows.push({
-      nameA: nodeA.span.name,
-      nameB: nodeB?.span.name ?? '—',
-      durationA: durA,
-      durationB: durB,
-      delta: durB - durA,
-      depth: nodeA.depth,
-      isError: nodeA.span.status === 'ERROR' || nodeB?.span.status === 'ERROR',
-      component: spanComponent(nodeA.span) || undefined,
-    })
-    bByNameDepth.delete(key) // consume match
-  }
-
-  // Add unmatched B spans
-  for (const [, nodeB] of bByNameDepth) {
-    rows.push({
-      nameA: '—',
-      nameB: nodeB.span.name,
-      durationA: 0,
-      durationB: nodeB.span.durationMs,
-      delta: nodeB.span.durationMs,
-      depth: nodeB.depth,
-      isError: nodeB.span.status === 'ERROR',
-      component: spanComponent(nodeB.span) || undefined,
-    })
-  }
-
-  return rows
-}
+import type { TraceGroup } from './types'
+import { buildTree, fmtDuration, fmtTime, EXEC_WASM_PREFIX, spanComponent, spanFailed } from './traceUtils'
+import { deltaText, matchSpanTrees } from './comparison'
 
 function deltaColor(delta: number): string {
-  if (delta < -1) return 'text-green-600'
-  if (delta > 1) return 'text-red-600'
-  return 'text-gray-400'
-}
-
-function deltaText(delta: number): string {
-  if (Math.abs(delta) < 1) return '—'
-  const sign = delta > 0 ? '+' : ''
-  return `${sign}${fmtDuration(delta)}`
+  if (delta < 0) return 'text-emerald-700'
+  if (delta > 0) return 'text-red-700'
+  return 'text-slate-500'
 }
 
 export default function TraceComparison({
@@ -81,77 +17,71 @@ export default function TraceComparison({
   traceB: TraceGroup
   colorMap: Map<string, string>
 }) {
-  const treeA = useMemo(() => buildTree(traceA.spans), [traceA.spans])
-  const treeB = useMemo(() => buildTree(traceB.spans), [traceB.spans])
-  const rows = useMemo(() => matchSpanTrees(treeA, treeB), [treeA, treeB])
-
+  const rows = useMemo(() => matchSpanTrees(buildTree(traceA.spans), buildTree(traceB.spans)), [traceA, traceB])
   const totalDelta = traceB.durationMs - traceA.durationMs
 
   return (
-    <div className="flex-1 flex flex-col overflow-hidden text-xs">
-      {/* Summary bar */}
-      <div className="flex items-center gap-6 px-4 py-2.5 bg-gray-50 border-b border-gray-200 text-gray-500 shrink-0">
-        <span>Trace A: <strong className="text-gray-900">{fmtDuration(traceA.durationMs)}</strong> <span className="text-gray-400 font-mono">({fmtTime(traceA.startMs)})</span></span>
-        <span>Trace B: <strong className="text-gray-900">{fmtDuration(traceB.durationMs)}</strong> <span className="text-gray-400 font-mono">({fmtTime(traceB.startMs)})</span></span>
-        <span>Delta: <strong className={deltaColor(totalDelta)}>{deltaText(totalDelta)}</strong></span>
-        <span>Spans: <strong className="text-gray-900">{traceA.spanCount}</strong> vs <strong className="text-gray-900">{traceB.spanCount}</strong></span>
-      </div>
-
-      {/* Column headers */}
-      <div className="flex border-b border-gray-200 text-xs font-semibold text-gray-500 uppercase tracking-wider bg-gray-50 shrink-0">
-        <div className="flex-1 px-4 py-2">Span</div>
-        <div className="w-24 px-2 py-2 text-right">Trace A</div>
-        <div className="w-24 px-2 py-2 text-right">Trace B</div>
-        <div className="w-24 px-2 py-2 text-right">Delta</div>
-      </div>
-
-      {/* Rows */}
-      <div className="flex-1 overflow-y-auto">
-        {rows.map((row, i) => {
-          const color = row.component ? (colorMap.get(row.component) ?? '#6b7280') : '#6b7280'
-          const name = row.nameA !== '—' ? row.nameA : row.nameB
-          const isExec = name.startsWith(EXEC_WASM_PREFIX)
-          const displayName = isExec ? name.slice(EXEC_WASM_PREFIX.length) : name
-          const isMissing = row.nameA === '—' || row.nameB === '—'
-
+    <div className="flex-1 flex flex-col min-h-0 text-xs">
+      <div className="trace-comparison">
+        {[traceA, traceB].map((trace, i) => {
+          const label = trace.httpMethod && trace.httpPath ? trace.httpMethod + ' ' + trace.httpPath : trace.rootName
+          const source = [...trace.components].join(', ')
           return (
-            <div
-              key={i}
-              className={`flex items-center border-b border-gray-100 ${
-                isMissing ? 'bg-gray-50/50 opacity-60' : row.isError ? 'bg-red-50/30' : ''
-              }`}
-            >
-              <div className="flex-1 flex items-center gap-1.5 py-1.5 pr-2 overflow-hidden" style={{ paddingLeft: `${12 + row.depth * 14}px` }}>
-                {row.isError
-                  ? <AlertCircle className="w-3 h-3 text-red-500 shrink-0" />
-                  : <div className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: color }} />
-                }
-                {isExec ? (
-                  <>
-                    <Cpu className="w-3 h-3 shrink-0" style={{ color }} />
-                    <span className="font-semibold truncate" style={{ color }}>{displayName}</span>
-                  </>
-                ) : (
-                  <span className="font-mono truncate text-gray-800">{displayName}</span>
-                )}
-                {isMissing && (
-                  <span className="shrink-0 text-[10px] font-mono px-1 py-px rounded bg-gray-100 text-gray-500">
-                    {row.nameA === '—' ? 'only in B' : 'only in A'}
-                  </span>
-                )}
-              </div>
-              <div className="w-24 text-right px-2 py-1.5 font-mono text-gray-500">
-                {row.durationA > 0 ? fmtDuration(row.durationA) : '—'}
-              </div>
-              <div className="w-24 text-right px-2 py-1.5 font-mono text-gray-500">
-                {row.durationB > 0 ? fmtDuration(row.durationB) : '—'}
-              </div>
-              <div className={`w-24 text-right px-2 py-1.5 font-mono font-semibold ${deltaColor(row.delta)}`}>
-                {deltaText(row.delta)}
-              </div>
+            <div className="trace-comparison-item" key={trace.traceId} title={trace.traceId}>
+              <span className="trace-letter" aria-label={i ? 'Trace B' : 'Trace A'}>{i ? 'B' : 'A'}</span>
+              <strong className="truncate font-mono" title={label}>{label}</strong>
+              <strong className="font-mono ml-auto">{fmtDuration(trace.durationMs)}</strong>
+              <span className="text-[var(--muted)] truncate tabular-nums col-start-2 col-end-4" title={source}>
+                {source && <span className="font-medium text-teal-800">{source} · </span>}
+                {trace.timeEstimated && '≈'}{fmtTime(trace.startMs)} · {trace.spanCount} {trace.spanCount === 1 ? 'span' : 'spans'}
+              </span>
             </div>
           )
         })}
+        <span title="Elapsed time of B minus A" className="text-[var(--muted)]">
+          Delta <strong className={`font-mono ${deltaColor(totalDelta)}`}>{deltaText(totalDelta)}</strong>
+        </span>
+      </div>
+      <div className="overflow-auto">
+        <table className="w-full min-w-[35rem] table-fixed text-right">
+          <thead className="trace-table-head">
+            <tr className="border-b border-slate-200">
+              <th scope="col" className="text-left px-4 py-2">Span</th>
+              {['Trace A', 'Trace B', 'Delta'].map(label => <th scope="col" key={label} className="w-24 px-3">{label}</th>)}
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map(({ a, b }) => {
+              const { span, depth, request } = (a ?? b)!
+              const component = spanComponent(span)
+              const color = colorMap.get(component) ?? '#64748b'
+              const isExec = span.name.startsWith(EXEC_WASM_PREFIX)
+              const operation = [request?.method, request?.path].filter(Boolean).join(' ')
+              const label = isExec ? [component, operation].filter(Boolean).join(' · ') : span.name
+              const isError = (a && spanFailed(a.span)) || (b && spanFailed(b.span))
+              const delta = (b?.span.durationMs ?? 0) - (a?.span.durationMs ?? 0)
+              return (
+                <tr
+                  key={a ? 'a-' + a.span.spanId : 'b-' + span.spanId}
+                  className={`border-b border-slate-100 font-mono hover:bg-teal-50/50 ${isError ? 'bg-red-50/50' : !a || !b ? 'bg-slate-50/50' : ''}`}
+                >
+                  <td className="py-2.5 pr-2" style={{ paddingLeft: 16 + Math.min(depth, 7) * 14 }}>
+                    <div className="flex items-center gap-1.5">
+                      {isError ? <AlertCircle aria-label="Error" className="w-3 h-3 text-red-600 shrink-0" />
+                       : isExec ? <Cpu className="w-3.5 h-3.5 shrink-0" style={{ color }} />
+                       : <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: color }} />}
+                      <span className="truncate" title={label}>{label}</span>
+                      {(!a || !b) && <span className="badge-gray shrink-0">Only in {a ? 'A' : 'B'}</span>}
+                    </div>
+                  </td>
+                  <td className="px-3 text-[var(--muted)]">{a ? fmtDuration(a.span.durationMs) : '—'}</td>
+                  <td className="px-3 text-[var(--muted)]">{b ? fmtDuration(b.span.durationMs) : '—'}</td>
+                  <td className={`px-3 font-semibold ${deltaColor(delta)}`}>{deltaText(delta)}</td>
+                </tr>
+              )
+            })}
+          </tbody>
+        </table>
       </div>
     </div>
   )

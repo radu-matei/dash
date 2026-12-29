@@ -1,56 +1,40 @@
 import { useMemo } from 'react'
+import { ScrollText } from 'lucide-react'
 import type { TraceGroup } from './types'
 import { fmtTime } from './traceUtils'
+import { useAppStore } from '../../store/appContext'
 import { useLogStore } from '../../store/logContext'
-import { parseLogLine, type ParsedLine } from '../LogViewer'
+import { LogHeader, LogRow, parseLogLine } from '../LogViewer'
 
 export default function RelatedLogs({ trace }: { trace: TraceGroup }) {
   const { rawLines } = useLogStore()
+  const { colors } = useAppStore()
 
-  // Parse only lines that might have timestamps (skip if no log store data)
-  const related = useMemo<ParsedLine[]>(() => {
-    const BUFFER_MS = 500 // catch logs slightly outside the trace window
-    return rawLines
-      .map(parseLogLine)
-      .filter(l => {
-        if (l.timestampMs === null) return false
-        return l.timestampMs >= trace.startMs - BUFFER_MS &&
-               l.timestampMs <= trace.endMs + BUFFER_MS
-      })
-  }, [rawLines, trace.startMs, trace.endMs])
+  // Use exact trace context so unrelated concurrent requests stay separate.
+  const related = useMemo(() => {
+    return rawLines.filter(l => l.traceId === trace.traceId).map(parseLogLine)
+  }, [rawLines, trace.traceId])
 
-  if (related.length === 0) {
+  if (!related.length) {
     return (
-      <div className="flex flex-col items-center justify-center h-32 text-gray-400 gap-2 text-xs">
-        <p>No timestamped log lines found during this trace window.</p>
-        <p className="text-gray-300">
-          {fmtTime(trace.startMs)} → {fmtTime(trace.endMs)}
-        </p>
+      <div className="trace-empty">
+        <ScrollText size={21} />
+        <strong>No logs carrying this trace ID.</strong>
+        <p>Logs without trace context are excluded.</p>
+        <code className="text-xs">{fmtTime(trace.startMs)} → {fmtTime(trace.endMs)}</code>
       </div>
     )
   }
 
   return (
-    <div className="flex-1 overflow-y-auto font-mono text-xs">
-      {related.map(l => (
-        <div
-          key={l.id}
-          className={`flex items-start px-4 py-0.5 border-b border-gray-50 leading-5 ${
-            l.level === 'ERROR' ? 'bg-red-50/50' :
-            l.level === 'WARN'  ? 'bg-amber-50/30' : ''
-          }`}
-        >
-          <span className="w-24 shrink-0 text-gray-400 tabular-nums">{l.timestamp}</span>
-          <span className="w-20 shrink-0 text-gray-400 truncate">{l.source?.split('::').pop() ?? l.raw.stream}</span>
-          <span className={`flex-1 break-all ${
-            l.level === 'ERROR' ? 'text-red-700' :
-            l.level === 'WARN'  ? 'text-amber-800' :
-            l.level === 'TRACE' ? 'text-gray-400' : 'text-gray-700'
-          }`}>
-            {l.message}
-          </span>
-        </div>
-      ))}
+    <div className="logs-pane flex flex-col min-h-0 flex-1">
+      <div className="logs-scroll overflow-y-auto font-mono text-xs">
+        <LogHeader compact={false} />
+        {related.map(line => (
+          <LogRow key={line.id} line={line} color={colors.get(line.raw.component ?? '')}
+            compact={false} search="" match={false} />
+        ))}
+      </div>
     </div>
   )
 }

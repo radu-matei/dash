@@ -1,68 +1,43 @@
-import { Database, RefreshCw, Search, Plus } from 'lucide-react'
+import { ArrowDownAZ, ArrowUpZA, X } from 'lucide-react'
+import Dropdown from '../Dropdown'
+import { SearchField } from '../Workspace'
 
 interface Props {
-  stores: string[]
-  activeStore: string | null
-  onStoreChange: (store: string) => void
+  searchRef: React.RefObject<HTMLInputElement>
   filter: string
-  onFilterChange: (filter: string) => void
-  onAddKey: () => void
-  loading: boolean
-  onRefresh: () => void
-  searchRef?: React.RefObject<HTMLInputElement>
+  onFilter: (value: string) => void
+  prefix: string
+  prefixes: [string, number][]
+  setPrefix: (value: string) => void
+  total: number
+  count: number
+  descending: boolean
+  onSort: () => void
+  selecting: boolean
+  onSelect: () => void
+  disabled: boolean
 }
 
-export default function KVToolbar({
-  stores,
-  activeStore,
-  onStoreChange,
-  filter,
-  onFilterChange,
-  onAddKey,
-  loading,
-  onRefresh,
-  searchRef,
-}: Props) {
-  return (
-    <div className="page-header shrink-0">
-      <div className="flex items-center gap-3">
-        <h1 className="page-title">KV Explorer</h1>
-        {stores.length > 0 && (
-          <div className="tab-group">
-            {stores.map(s => (
-              <button
-                key={s}
-                onClick={() => onStoreChange(s)}
-                className={`tab ${s === activeStore ? 'tab-active' : ''}`}
-              >
-                <Database className="w-3 h-3" />
-                {s}
-              </button>
-            ))}
-          </div>
-        )}
-      </div>
-
-      <div className="flex items-center gap-2">
-        <div className="relative">
-          <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-gray-400" />
-          <input
-            ref={searchRef}
-            type="text"
-            placeholder="Search keys…"
-            value={filter}
-            onChange={e => onFilterChange(e.target.value)}
-            className="input w-44 pl-8 text-xs"
-          />
-        </div>
-        <button onClick={onRefresh} className="btn btn-secondary btn-sm" title="Refresh">
-          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-        </button>
-        <button onClick={onAddKey} className="btn btn-primary btn-sm">
-          <Plus className="w-3.5 h-3.5" />
-          Add Key
-        </button>
-      </div>
+export default function KVToolbar({ filter, onFilter, prefix, prefixes, setPrefix, searchRef, count, total, descending, onSort, selecting, onSelect, disabled }: Props) {
+  const Sort = descending ? ArrowUpZA : ArrowDownAZ
+  const label = descending ? 'Sort keys A to Z' : 'Sort keys Z to A'
+  return <header className="kv-tools">
+    <div className="flex items-center gap-1">
+      <h2 className="font-semibold text-sm">Keys</h2>
+      <span className="text-xs text-slate-500 tabular-nums">{count !== total && count + ' of '}{total}</span>
+      <button className="btn-ghost btn-icon ml-auto" title={label} aria-label={label} onClick={onSort}><Sort size={15} /></button>
+      <button className="btn-ghost text-xs" aria-pressed={selecting} onClick={onSelect} disabled={disabled || !total}>
+        {selecting ? 'Cancel' : 'Select'}
+      </button>
     </div>
-  )
+    <SearchField inputRef={searchRef} value={filter} onChange={onFilter} label="Find a key" hint="/" />
+    {!prefix && prefixes.length > 0 && <Dropdown aria-label="Key prefix" className="kv-prefix-picker"
+      value="" onChange={setPrefix} options={[
+        { value: '', label: 'All prefixes' },
+        ...prefixes.map(([p, count]) => ({ value: p, label: `${p} (${count})` })),
+      ]} />}
+    {prefix && <button className="kv-prefix" onClick={() => setPrefix('')} title="Clear prefix" aria-label="Clear prefix">
+      <code className="truncate">{prefix}</code><X size={13} />
+    </button>}
+  </header>
 }

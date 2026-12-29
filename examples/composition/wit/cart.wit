@@ -1,0 +1,14 @@
+package shop:cart;
+
+interface pricing {
+    /// Total price in cents after any volume discount.
+    total: func(unit-cents: u32, quantity: u32) -> u64;
+}
+
+world checkout {
+    import pricing;
+}
+
+world calculator {
+    export pricing;
+}

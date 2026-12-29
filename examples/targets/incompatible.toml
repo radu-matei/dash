@@ -1,0 +1,32 @@
+spin_manifest_version = 2
+
+[application]
+name = "incompatible-quotes"
+# Run spin build --from incompatible.toml to see two target failures.
+# The WASI 0.3 quote handler runs on Spin 4.4.0. The spin-up@3.6 target
+# requires an older WASI HTTP export, which spin build reports separately.
+targets = ["spin-up@3.6", "containerd-shim-spin@0.28.0", "akamai-functions"]
+
+[[trigger.http]]
+route = "/..."
+component = "quotes"
+
+[component.quotes]
+source = "target/wasm32-wasip2/release/quotes.wasm"
+allowed_outbound_hosts = ["http://pricing.spin.internal"]
+key_value_stores = ["default"]
+
+# Compile the same handlers as the reuse example into this app's own directory.
+[component.quotes.build]
+command = "cargo build --manifest-path ../reuse/Cargo.toml --locked --target-dir target --target wasm32-wasip2 --release"
+
+[[trigger.http]]
+route = { private = true }
+component = "pricing"
+
+[component.pricing]
+source = "target/wasm32-wasip2/release/quotes.wasm"
+key_value_stores = ["default"]
+# This component replaces the app's targets. The local policy below deliberately
+# excludes the default store requested by this version of the guest.
+targets = [{ path = "pricing-host.toml" }]

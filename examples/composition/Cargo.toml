@@ -1,0 +1,19 @@
+[workspace]
+members = ["pricing"]
+resolver = "3"
+
+[workspace.dependencies]
+wit-bindgen = "0.63"
+
+[package]
+name = "checkout"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+spin-sdk = { version = "8", default-features = false, features = ["http"] }
+wit-bindgen.workspace = true

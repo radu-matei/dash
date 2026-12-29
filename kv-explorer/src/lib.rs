@@ -1,4 +1,5 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
+use percent_encoding::percent_decode_str;
 use spin_sdk::{
     http::{IntoResponse, Params, Request, Router},
     http_component,
@@ -50,7 +51,7 @@ async fn list_keys(_req: Request, params: Params) -> Result<impl IntoResponse> {
 /// Binary in, binary out.
 async fn get_key(req: Request, params: Params) -> Result<impl IntoResponse> {
     let store_name = params.get("store").unwrap_or_default();
-    let key = extract_key(req.uri(), store_name);
+    let key = extract_key(req.path(), store_name)?;
     tracing::info!("Getting key: {key} from store: {store_name}");
 
     let store = Store::open(store_name)?;
@@ -60,10 +61,15 @@ async fn get_key(req: Request, params: Params) -> Result<impl IntoResponse> {
 
     let value = store.get(&key)?.unwrap_or_default();
 
-    Ok(spin_sdk::http::Response::builder()
+    // The key can contain arbitrary UTF-8, including newlines. Preserve the
+    // convenience header only for values that can be represented safely.
+    let mut response = spin_sdk::http::Response::builder();
+    if key.bytes().all(|b| (b' '..=b'~').contains(&b)) {
+        response.header("x-kv-key", &key);
+    }
+    Ok(response
         .status(200)
         .header("content-type", "application/octet-stream")
-        .header("x-kv-key", &key)
         .header("x-kv-size", value.len().to_string())
         .body(value)
         .build())
@@ -72,8 +78,11 @@ async fn get_key(req: Request, params: Params) -> Result<impl IntoResponse> {
 /// POST /api/stores/:store/keys/{key} — raw bytes in body, stored as-is.
 async fn set_key(req: Request, params: Params) -> Result<impl IntoResponse> {
     let store_name = params.get("store").unwrap_or_default();
-    let key = extract_key(req.uri(), store_name);
-    tracing::info!("Setting key: {key} in store: {store_name} ({} bytes)", req.body().len());
+    let key = extract_key(req.path(), store_name)?;
+    tracing::info!(
+        "Setting key: {key} in store: {store_name} ({} bytes)",
+        req.body().len()
+    );
 
     let store = Store::open(store_name)?;
     store.set(&key, req.body())?;
@@ -84,57 +93,51 @@ async fn set_key(req: Request, params: Params) -> Result<impl IntoResponse> {
 /// DELETE /api/stores/:store/keys/{key}
 async fn delete_key(req: Request, params: Params) -> Result<impl IntoResponse> {
     let store_name = params.get("store").unwrap_or_default();
-    let key = extract_key(req.uri(), store_name);
+    let key = extract_key(req.path(), store_name)?;
     tracing::info!("Deleting key: {key} from store: {store_name}");
 
     let store = Store::open(store_name)?;
     store.delete(&key)?;
 
-    Ok(spin_sdk::http::Response::builder().status(200).body(()).build())
+    Ok(spin_sdk::http::Response::builder()
+        .status(200)
+        .body(())
+        .build())
 }
 
-/// Extract the key from the URI path after /keys/.
-/// The wildcard param doesn't decode, so we parse from the URI directly.
-/// The URI may include the full route prefix (e.g. /internal/kv-explorer/api/stores/...)
-/// or just the path-info portion (/api/stores/...).
-fn extract_key(uri: &str, store_name: &str) -> String {
-    let path = uri.split('?').next().unwrap_or(uri);
+/// Decode the escaped path exactly once as UTF-8. A plus in a path is a
+/// literal plus. Only a query string would interpret it as a space.
+fn extract_key(path: &str, store_name: &str) -> Result<String> {
     let needle = format!("/stores/{store_name}/keys/");
-    let raw = match path.find(&needle) {
-        Some(pos) => &path[pos + needle.len()..],
-        None => "",
-    };
-    url_decode(raw)
+    let (_, raw) = path.split_once(&needle).context("missing key path")?;
+    Ok(percent_decode_str(raw).decode_utf8()?.into_owned())
 }
 
-fn url_decode(s: &str) -> String {
-    let mut result = String::with_capacity(s.len());
-    let mut chars = s.bytes();
-    while let Some(b) = chars.next() {
-        if b == b'%' {
-            if let (Some(h), Some(l)) = (chars.next(), chars.next()) {
-                let hv = hex_val(h);
-                let lv = hex_val(l);
-                if let (Some(hv), Some(lv)) = (hv, lv) {
-                    result.push((hv << 4 | lv) as char);
-                    continue;
-                }
-            }
-            result.push('%');
-        } else if b == b'+' {
-            result.push(' ');
-        } else {
-            result.push(b as char);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_keys_once_and_preserve_utf8() {
+        for (escaped, expected) in [
+            ("a%3Fb%23%25:%2Fc", "a?b#%:/c"),
+            ("a+b%2Bc%20d", "a+b+c d"),
+            ("%252F%2F", "%2F/"),
+            ("%C3%A9%2F%F0%9F%9A%80", "é/🚀"),
+            ("%2E%2E", ".."),
+            ("", ""),
+        ] {
+            let uri = format!(
+                "http://localhost/internal/kv-explorer/api/stores/default/keys/{escaped}?ignored"
+            );
+            let req = Request::get(uri).build();
+            assert_eq!(extract_key(req.path(), "default").unwrap(), expected);
         }
     }
-    result
-}
 
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
+    #[test]
+    fn malformed_keys_do_not_alias_other_entries() {
+        assert!(extract_key("/stores/default/keys/%ff", "default").is_err());
+        assert!(extract_key("/stores/default", "default").is_err());
     }
 }

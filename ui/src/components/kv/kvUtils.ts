@@ -12,25 +12,27 @@ export interface KVKeyEntry {
 
 // ─── Type Detection ──────────────────────────────────────────────────────────
 
-/** Check if bytes are valid UTF-8 text. */
-function isText(bytes: ArrayBuffer): boolean {
+/** Preserve an initial UTF-8 BOM so editing or copying text won't drop it. */
+function decodeValue(bytes: ArrayBuffer): string | null {
   try {
-    const decoder = new TextDecoder('utf-8', { fatal: true })
-    decoder.decode(bytes)
-    return true
+    const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes)
+    return text.includes('\0') ? null : text
   } catch {
-    return false
+    return null
   }
 }
 
-export function detectValueType(bytes: ArrayBuffer): ValueType {
-  if (!isText(bytes)) return 'binary'
-  const text = new TextDecoder().decode(bytes)
+function valueType(text: string | null): ValueType {
+  if (text == null) return 'binary'
   try {
     JSON.parse(text)
     return 'json'
   } catch { /* not JSON */ }
   return 'string'
+}
+
+export function detectValueType(bytes: ArrayBuffer): ValueType {
+  return valueType(decodeValue(bytes))
 }
 
 // ─── Size Formatting ─────────────────────────────────────────────────────────
@@ -45,24 +47,15 @@ export function formatSize(bytes: number): string {
 
 /** Create a KVKeyEntry from raw bytes returned by the API. */
 export function enrichKeyEntry(key: string, rawBytes: ArrayBuffer): KVKeyEntry {
-  const type = detectValueType(rawBytes)
+  const text = decodeValue(rawBytes)
+  const type = valueType(text)
   const size = rawBytes.byteLength
-  const value = type === 'binary'
-    ? `[binary data, ${formatSize(size)}]`
-    : new TextDecoder().decode(rawBytes)
+  const value = text ?? `[binary data, ${formatSize(size)}]`
   return { key, value, rawBytes, type, size }
 }
 
-// ─── Badge Helpers ───────────────────────────────────────────────────────────
-
-export const TYPE_BADGE_CLASS: Record<ValueType, string> = {
-  json: 'badge badge-blue',
-  string: 'badge badge-gray',
-  binary: 'badge badge-purple',
-}
-
-export const TYPE_LABEL: Record<ValueType, string> = {
-  json: 'JSON',
-  string: 'STR',
-  binary: 'BIN',
+export function sameBytes(original: ArrayBuffer, current: ArrayBuffer): boolean {
+  if (original.byteLength !== current.byteLength) return false
+  const other = new Uint8Array(current)
+  return new Uint8Array(original).every((byte, i) => byte === other[i])
 }

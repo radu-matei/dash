@@ -1,0 +1,108 @@
+.call-activity { border-top: 1px solid var(--line); font-size: 13px }
+.call-header, .call-heading, .call-actions, .call-empty, .call-mode, .call-route, .call-links, .call-links a {
+  display: flex; align-items: center;
+}
+.call-header, .call-empty { padding: 12px 20px; flex-wrap: wrap; gap: 10px }
+.call-heading { font-size: 15px; font-weight: 620; letter-spacing: -.025em; gap: 7px }
+.call-heading span { font-weight: 500 }
+.call-heading:hover { color: var(--teal) }
+.call-mode { font-weight: 570; gap: 5px; font-size: 12px; background: #fff3da; color: #865218; border-radius: 6px; padding: 3px 8px }
+.call-mode i { width: 7px; height: 7px; background: currentColor; border-radius: 50% }
+.call-mode.following { color: #087361; background: #ddf9ee }
+.call-mode.playing { color: #255fae; background: #e6f1ff }
+.call-hint, .call-empty { color: #586986 }
+.call-actions { gap: 7px; margin-left: auto }
+.call-actions button { white-space: nowrap }
+.call-empty { border-top: 1px solid #edf1f7; padding-block: 16px }
+.call-rows {
+  position: relative; overflow-y: auto; overflow-anchor: none;
+  max-height: 185px; background: white;
+}
+.call-columns, .call-row {
+  display: grid; align-items: center; gap: 12px; padding: 0 20px;
+  grid-template-columns: 102px minmax(0, 1fr) minmax(0, 1.3fr) 55px 146px 160px;
+}
+.call-columns {
+  color: #586986; font-weight: 550; font-size: 12px; background: #f7f9fc; height: 32px;
+  border-block: 1px solid #edf1f7;
+}
+.call-row { position: relative; min-height: 37px; font-size: 12px; font-variant-numeric: tabular-nums }
+.call-row + .call-row { border-top: 1px solid #edf1f7 }
+.call-row time, .call-row strong, .call-duration { font-family: "JetBrains Mono Variable", monospace }
+.call-row time { font-size: 11px; color: #5a6c85 }
+.call-row strong { font-weight: 550 }
+.call-row:hover { background: #f4f8fc }
+.call-row[aria-current=true] { box-shadow: inset 3px 0 #16b89e; background: #ecfaf7 }
+.call-activity:has(.call-mode:not(.following)) .call-row[aria-current=true] { box-shadow: inset 3px 0 #167ab7; background: #eef6ff }
+.call-select { position: absolute; inset: 0; width: 100%; touch-action: pan-y }
+.call-select:focus-visible { outline: 2px solid #087bbb; outline-offset: -2px }
+.call-route { min-width: 0; gap: 6px }
+.call-route svg { flex: none; color: #8092aa }
+.call-links { justify-content: flex-end; gap: 4px; white-space: nowrap }
+.call-links a { position: relative; border-radius: 5px; min-height: 28px; gap: 4px; color: var(--teal); font-weight: 550 }
+.call-links a[aria-label] { color: #526785; padding-inline: 5px; gap: 5px }
+.call-links a[aria-label]:hover { color: var(--ink); background: #e2ebf5 }
+.call-links a:last-child:hover { text-decoration: underline; text-underline-offset: 3px }
+.call-row:not([aria-current=true], :hover, :focus-within) .call-links { opacity: .7 }
+
+.call-filter { flex:1; max-width:260px; min-width:130px }
+.call-failed, .watch-call, .call-duration-heading button { display: flex; align-items: center; gap: 4px; font-size: 12px; font-weight: 550 }
+.call-failed { padding: 5px 7px; color: #aa3125; background: #fff3f0; border-radius: 6px }
+.call-failed[aria-pressed=true] { box-shadow: inset 0 0 0 1px #e88879 }
+.watch-call { flex-wrap: wrap; overflow-wrap: anywhere; padding: 10px 20px; color: var(--teal); background: #eefffa; gap: 7px; border-top: 1px solid #d5f3ed }
+.call-duration-heading, .call-duration { display: flex; align-items: center; justify-content: space-between }
+.call-duration-heading button { color: var(--teal); font-size: 11px }
+.call-duration-heading button:hover { text-decoration: underline }
+.duration-track { height: 5px; width: 65px; border-radius: 6px; background: #edf2f7; overflow: hidden }
+.duration-track i { display: block; min-width: 2px; height: 100%; border-radius: inherit; background: #3ab29e }
+.duration-track i[data-failed=true] { background: #cc594c }
+@container map (width < 950px) {
+  .call-hint, .call-links a[aria-label] span, .duration-track, .call-duration-heading button { display: none }
+  .call-columns, .call-row { gap: 8px; padding: 0 12px; grid-template-columns: 86px minmax(0, 1fr) minmax(0, 1.35fr) 50px 66px 106px }
+  .call-route { gap: 4px }
+}
+@container map (width < 730px) {
+  .call-columns { display: none }
+  .call-header { padding: 10px 12px; gap: 7px }
+  .call-rows { max-height: 208px; border-top: 1px solid var(--line) }
+  .call-row {
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    grid-template-areas: "op status duration" "route route links";
+    gap: 4px 8px; padding: 8px 12px;
+  }
+  .call-row time { display: none }
+  .call-row strong { grid-area: op }
+  .call-status { grid-area: status }
+  .call-duration { grid-area: duration }
+  .call-route { grid-area: route }
+  .call-links { grid-area: links }
+  .call-route { margin-right: 5px }
+  .call-actions { gap: 4px; flex-wrap: wrap }
+  .call-filter { order: 2; min-width: 50%; max-width: none }
+  .call-failed { order: 3 }
+}
+@container map (width < 480px) {
+  .call-actions { margin: 0; width: 100%; flex-wrap: wrap }
+  .call-actions .btn-primary { margin-left: auto }
+  .call-row { grid-template-areas: "op status duration" "route route route" "time links links"; padding-block: 7px; gap: 3px 6px }
+  .call-row time { display: block; grid-area: time }
+  .call-route, .call-links { margin: 0 }
+  .call-mode { font-size: 11px }
+  .call-header { font-size: 12px }
+  .call-links a[aria-label] span { display: inline }
+  .call-rows { max-height: 184px }
+  .call-header .btn-icon { width: 30px; padding: 5px }
+  .call-actions .btn-sm { font-size: 11px; padding-inline: 7px }
+  .call-header button { min-height: 30px }
+  .call-filter button { min-height: 18px }
+}
+
+.call-header > .call-longest, .call-small { display: none }
+@container map (width < 950px) {
+  .call-header > .call-longest { display: inline-flex; gap: 4px; align-items: center; margin-left: auto; font-size: 12px; font-weight: 550; color: var(--teal) }
+}
+@container map (width < 560px) {
+  .call-small { display: inline }
+  .call-wide { display: none }
+  .call-actions .btn-sm { flex-grow: 1; justify-content: center; padding-inline: 5px }
+}

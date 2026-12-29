@@ -37,26 +37,27 @@ export default function DurationChart({ traces }: { traces: TraceGroup[] }) {
   if (buckets.length <= 1) return null
 
   return (
-    <div className="flex items-center" title="Duration distribution">
-      <ResponsiveContainer width={100} height={24}>
+    <div className="flex items-center gap-2 pl-2 ml-1 border-l border-slate-200" title="Distribution of elapsed times">
+      <span className="text-xs text-[var(--muted)]">Elapsed</span>
+      <ResponsiveContainer width={86} height={24}>
         <BarChart data={buckets} margin={{ top: 0, right: 0, bottom: 0, left: 0 }}>
           <Tooltip
-            cursor={false}
+            cursor={false} allowEscapeViewBox={{ x: true, y: true }}
             content={({ active, payload }) => {
               if (!active || !payload?.[0]) return null
               const b = payload[0].payload as Bucket
               return (
-                <div className="bg-gray-900 text-white text-[10px] font-mono px-2 py-1 rounded shadow-lg">
+                <div className="bg-[var(--ink)] text-white text-xs whitespace-nowrap font-mono px-2 py-1 rounded-md shadow-lg">
                   {fmtDuration(b.from)}–{fmtDuration(b.to)}: {b.count}
                 </div>
               )
             }}
           />
-          <Bar dataKey="count" radius={[1, 1, 0, 0]}>
+          <Bar dataKey="count" radius={[2, 2, 0, 0]} minPointSize={value => (value ?? 0) > 0 ? 2 : 0} background={{ fill: '#f1f5f9' }} isAnimationActive={false}>
             {buckets.map((_, i) => (
               <Cell
                 key={i}
-                fill={hoveredIdx === i ? '#0284c7' : '#94a3b8'}
+                fill={hoveredIdx === i ? '#087465' : '#55afa1'}
                 onMouseEnter={() => setHoveredIdx(i)}
                 onMouseLeave={() => setHoveredIdx(null)}
               />

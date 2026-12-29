@@ -1,17 +1,7 @@
-import { useCallback, useEffect, useState } from 'react'
+import { Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { NavLink, Outlet, useLocation } from 'react-router-dom'
-import {
-  Activity,
-  ChevronsLeft,
-  ChevronsRight,
-  Database,
-  ExternalLink,
-  FlaskConical,
-  LayoutDashboard,
-  ScrollText,
-  Search,
-  TrendingUp,
-} from 'lucide-react'
+import { ChevronsLeft, ChevronsRight, ExternalLink, Search } from 'lucide-react'
+import { navigation } from './navigation'
 import { useAppStore } from '../store/appContext'
 import { useCommandPalette } from './CommandPalette'
 
@@ -33,38 +23,6 @@ const STATUS_LABELS: Record<string, string> = {
   running:    'Running',
   stopped:    'Stopped',
   error:      'Error',
-}
-
-// ─── Navigation config ────────────────────────────────────────────────────────
-
-type NavItem = { to: string; label: string; Icon: typeof LayoutDashboard }
-type NavSection = { label: string; items: NavItem[] }
-
-function buildNavSections(): NavSection[] {
-  const sections: NavSection[] = [
-    {
-      label: 'Application',
-      items: [
-        { to: '/app', label: 'Overview', Icon: LayoutDashboard },
-        { to: '/logs', label: 'Logs', Icon: ScrollText },
-        { to: '/traces', label: 'Traces', Icon: Activity },
-        { to: '/metrics', label: 'Metrics', Icon: TrendingUp },
-      ],
-    },
-    {
-      label: 'Data',
-      items: [
-        { to: '/kv', label: 'KV Explorer', Icon: Database },
-      ],
-    },
-  ]
-  sections.push({
-    label: 'Testing',
-    items: [
-      { to: '/tests', label: 'HTTP Tests', Icon: FlaskConical },
-    ],
-  })
-  return sections
 }
 
 // ─── Persist sidebar state ───────────────────────────────────────────────────
@@ -90,13 +48,31 @@ function useCollapsed(): [boolean, () => void] {
 const REPO = 'https://github.com/radu-matei/dash'
 
 export default function Layout() {
-  const { app } = useAppStore()
+  const { app, appUrl } = useAppStore()
   const { open: openPalette } = useCommandPalette()
   const status = app?.status ?? 'starting'
-  const [collapsed, toggle] = useCollapsed()
+  const [preference, toggle] = useCollapsed()
+  const [compact, setCompact] = useState(() => window.innerWidth < 900)
+  useEffect(() => {
+    const media = window.matchMedia('(max-width: 899px)')
+    const update = () => setCompact(media.matches)
+    media.addEventListener('change', update)
+    return () => media.removeEventListener('change', update)
+  }, [])
+  const collapsed = compact || preference
   const isMac = typeof navigator !== 'undefined' && /Mac|iPod|iPhone|iPad/.test(navigator.userAgent)
   const location = useLocation()
-  const navSections = buildNavSections()
+  const nav = useRef<HTMLElement>(null)
+  useLayoutEffect(() => {
+    const list = nav.current
+    if (!list) return
+    const reveal = () => list.querySelector('[aria-current="page"]')?.scrollIntoView({ block: 'nearest' })
+    reveal()
+    const observer = new ResizeObserver(reveal)
+    observer.observe(list)
+    return () => observer.disconnect()
+  }, [location.pathname])
+  const navSections = navigation
   const pageTitle = navSections
     .flatMap(s => s.items)
     .find(i => location.pathname.startsWith(i.to))?.label
@@ -108,14 +84,15 @@ export default function Layout() {
 
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key === 'b' && !e.shiftKey) {
+      if (e.defaultPrevented || document.querySelector('dialog[open], [aria-modal="true"]')) return
+      if (!compact && (e.metaKey || e.ctrlKey) && e.key === 'b' && !e.shiftKey) {
         e.preventDefault()
         toggle()
       }
     }
     window.addEventListener('keydown', handler)
     return () => window.removeEventListener('keydown', handler)
-  }, [toggle])
+  }, [toggle, compact])
 
   const [sha, setSha] = useState<string | null>(null)
   useEffect(() => {
@@ -126,93 +103,55 @@ export default function Layout() {
   }, [])
 
   return (
-    <div className="flex h-screen overflow-hidden bg-gray-50">
+    <div className="flex h-dvh overflow-hidden bg-[#f6f8fb]">
       {/* ── Sidebar ──────────────────────────────────────────── */}
       <aside
-        className={`flex flex-col shrink-0 bg-spin-oxfordblue transition-[width] duration-200 ease-in-out ${
-          collapsed ? 'w-14' : 'w-56'
+        className={`dash-sidebar flex flex-col shrink-0 bg-spin-oxfordblue transition-[width] duration-200 ease-in-out ${
+          collapsed ? 'w-12 sm:w-14' : 'w-[216px]'
         }`}
       >
-        {/* Logo + app name */}
-        <div className={`flex items-center h-14 border-b border-white/[0.10] shrink-0 ${collapsed ? 'justify-center px-0' : 'gap-3 px-4'}`}>
-          <img src="/spin-favicon.png" className="w-7 h-7 rounded shrink-0 invert" alt="Spin" />
-          {!collapsed && (
-            <div className="min-w-0">
-              <a
-                href="https://spinframework.dev"
-                target="_blank"
-                rel="noopener noreferrer"
-                className="text-sm font-bold tracking-wide text-white leading-none hover:text-spin-seagreen transition-colors"
-              >
-                SPIN
-              </a>
-              <p className="text-[11px] text-gray-300 truncate mt-0.5">
-                {app?.name ?? 'dashboard'}
-              </p>
-            </div>
-          )}
-        </div>
-
-        {/* Status banner */}
-        <div className={`flex items-center border-b border-white/[0.08] bg-white/[0.03] shrink-0 h-[37px] ${
-          collapsed ? 'justify-center px-0' : 'gap-2.5 px-4'
-        }`}>
-          <span className={`status-dot ${STATUS_COLORS[status]}`} title={collapsed ? STATUS_LABELS[status] : undefined} />
-          {!collapsed && (
-            <>
-              <span className="text-xs font-medium text-gray-200">
-                {STATUS_LABELS[status]}
-              </span>
-              {status === 'error' && app?.error && (
-                <span className="text-xs text-red-400 truncate" title={app.error}>
-                  — {app.error.split('\n')[0]}
-                </span>
-              )}
-            </>
-          )}
+        <a href="https://spinframework.dev" target="_blank" rel="noopener noreferrer"
+          title="Spin Framework" className="dash-brand flex items-center justify-center gap-2 h-[68px] shrink-0">
+          <img src="/spin-favicon.png" className="w-8 h-8 invert" alt="Spin" />
+          {!collapsed && <span className="text-[17px] font-semibold tracking-tight text-white">Spin Dashboard</span>}
+        </a>
+        <div className={collapsed ? 'mx-auto mb-2' : 'mx-3 mb-4 rounded-xl border border-white/10 bg-white/[0.045] p-3'}>
+          <div className={collapsed ? 'flex justify-center' : 'flex items-center gap-2'}>
+            <span className={`status-dot shrink-0 ${STATUS_COLORS[status]}`} title={STATUS_LABELS[status]} />
+            {!collapsed && <span className="truncate text-sm font-medium text-white" title={app?.name}>{app?.name ?? STATUS_LABELS[status]}</span>}
+          </div>
+          {!collapsed && <div className="mt-1 pl-4 text-xs text-gray-300 truncate" title={app?.error || undefined}>
+            {STATUS_LABELS[status]}{app?.runtime?.version && ' · Spin ' + app.runtime.version}{app?.error && ' · ' + app.error}
+          </div>}
+          {appUrl && <a href={appUrl} target="_blank" rel="noopener noreferrer"
+            className="flex items-center justify-center gap-2 mt-2 text-spin-seagreen hover:text-white"
+            title={`Open app at ${appUrl}`}>
+            {!collapsed && <span className="text-xs font-mono flex-1 truncate">{appUrl.replace(/^https?:\/\//, '')}</span>}
+            <ExternalLink size={14} className="shrink-0" />
+          </a>}
         </div>
 
         {/* Search / command palette trigger */}
         <button
-          onClick={openPalette}
-          className={`flex items-center rounded-lg text-gray-400 hover:text-gray-200 hover:bg-white/[0.08] transition-colors shrink-0 ${
-            collapsed ? 'justify-center mx-1.5 mt-2 px-0 py-2' : 'gap-2.5 mx-3 mt-2 px-3 py-2'
+          onClick={openPalette} aria-label="Search dashboard" aria-keyshortcuts="Control+k Meta+k" aria-haspopup="dialog"
+          className={`flex items-center rounded-lg text-slate-300 hover:text-white hover:bg-white/[0.08] transition-colors shrink-0 ${
+            collapsed ? 'justify-center mx-1.5 mt-2 px-0 py-2 border border-white/15 bg-white/[0.05]' : 'gap-2.5 mx-3 px-3 py-2 border border-white/15 bg-white/[0.06]'
           }`}
           title={`Search (${isMac ? '⌘' : 'Ctrl+'}K)`}
         >
-          <Search className="w-3.5 h-3.5 shrink-0" />
+          <Search className="w-4 h-4 shrink-0" />
           {!collapsed && (
             <>
-              <span className="text-xs flex-1 text-left">Search…</span>
-              <kbd className="text-[10px] font-mono text-gray-500 bg-white/[0.08] px-1.5 py-0.5 rounded">
-                {isMac ? '⌘K' : '⌃K'}
+              <span className="text-[13px] font-medium flex-1 text-left">Search</span>
+              <kbd className="text-[11px] font-mono text-slate-200 bg-white/[0.08] px-1.5 py-0.5 rounded">
+                {isMac ? '⌘K' : 'Ctrl K'}
               </kbd>
             </>
           )}
         </button>
 
-        {/* Open app link — only shown when --listen was provided */}
-        {app?.listenAddr && (
-          <a
-            href={app.listenAddr}
-            target="_blank"
-            rel="noopener noreferrer"
-            className={`flex items-center rounded-lg bg-spin-seagreen/10 hover:bg-spin-seagreen/[0.18] transition-colors shrink-0 ${
-              collapsed ? 'justify-center mx-1.5 my-2 px-0 py-2' : 'gap-2 mx-3 my-2 px-3 py-2'
-            }`}
-            title={`Open app at ${app.listenAddr}`}
-          >
-            <ExternalLink className="w-3.5 h-3.5 text-spin-seagreen shrink-0" />
-            {!collapsed && (
-              <span className="text-xs font-medium text-spin-seagreen/90 truncate flex-1">
-                {app.listenAddr.replace(/^https?:\/\//, '')}
-              </span>
-            )}
-          </a>
-        )}
-
         {/* Navigation */}
-        <nav className={`flex-1 overflow-y-auto py-3 space-y-4 ${collapsed ? 'px-1.5' : 'px-2'}`}>
+        <nav ref={nav} aria-label="Dashboard" className={`dash-nav flex-1 overflow-y-auto py-5 space-y-6 ${collapsed ? 'px-1.5' : 'px-3'}`}>
           {navSections.map(section => (
             <div key={section.label}>
               {!collapsed && <p className="section-label">{section.label}</p>}
@@ -221,7 +160,7 @@ export default function Layout() {
                   <li key={to}>
                     <NavLink
                       to={to}
-                      title={collapsed ? label : undefined}
+                      aria-label={label} title={collapsed ? label : undefined}
                       className={({ isActive }) =>
                         collapsed
                           ? `flex items-center justify-center w-full py-2 rounded-lg transition-all duration-150 ${
@@ -232,7 +171,7 @@ export default function Layout() {
                           : isActive ? 'nav-item-active' : 'nav-item-inactive'
                       }
                     >
-                      <Icon className="w-4 h-4 shrink-0" />
+                      <Icon className="w-[17px] h-[17px] shrink-0" />
                       {!collapsed && label}
                     </NavLink>
                   </li>
@@ -243,47 +182,47 @@ export default function Layout() {
         </nav>
 
         {/* Footer: branding + version + collapse toggle */}
-        <div className={`border-t border-white/[0.08] shrink-0 ${collapsed ? '' : 'px-4 py-2'}`}>
+        <div className={`dash-footer border-t border-white/[0.08] shrink-0 ${collapsed ? '' : 'px-4 py-2'}`}>
           {!collapsed && (
             <div className="flex items-center gap-2 mb-2 px-1">
               <a
                 href="https://spinframework.dev"
                 target="_blank"
                 rel="noopener noreferrer"
-                className="flex items-center gap-1.5 opacity-50 hover:opacity-90 transition-opacity"
+                className="flex items-center gap-1.5 opacity-80 hover:opacity-100 transition-opacity"
                 title="Spin Framework"
               >
                 <img src="/spin-favicon.png" className="w-3.5 h-3.5 shrink-0 invert" alt="Spin" />
                 <span className="text-[10px] font-medium text-gray-400">Spin</span>
               </a>
-              <span className="text-gray-600 text-[10px]">·</span>
+              <span className="text-slate-400 text-[10px]">·</span>
               <a
                 href="https://www.cncf.io"
                 target="_blank"
                 rel="noopener noreferrer"
-                className="opacity-40 hover:opacity-80 transition-opacity"
+                className="opacity-70 hover:opacity-100 transition-opacity"
                 title="A CNCF project"
               >
-                <img src="/cncf-white.svg" className="h-3" alt="CNCF" />
+                <img src="/cncf-white.svg" className="h-4" alt="CNCF" />
               </a>
             </div>
           )}
           {!collapsed && sha && (
             <div className="flex items-center gap-1.5 min-w-0 mb-1.5 px-1">
-              <span className="text-[10px] text-gray-500 shrink-0">dashboard</span>
-              <span className="text-gray-600 text-[10px]">·</span>
+              <span className="text-[10px] text-slate-400 shrink-0">dashboard</span>
+              <span className="text-slate-400 text-[10px]">·</span>
               <a
                 href={`${REPO}/commit/${sha.replace(/-dev$/, '')}`}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="text-[10px] text-gray-500 hover:text-gray-300 font-mono truncate transition-colors"
+                className="text-[10px] text-slate-400 hover:text-gray-300 font-mono truncate transition-colors"
                 title={`Commit ${sha}`}
               >
                 {sha}
               </a>
             </div>
           )}
-          <button
+          {!compact && <button
             onClick={toggle}
             className={`flex items-center w-full text-gray-400 hover:text-white hover:bg-white/[0.06] rounded-lg transition-colors ${
               collapsed ? 'justify-center py-3' : 'gap-2 px-2 py-1.5'
@@ -296,19 +235,21 @@ export default function Layout() {
                 <>
                   <ChevronsLeft className="w-4 h-4 shrink-0" />
                   <span className="text-[11px] flex-1 text-left">Collapse</span>
-                  <kbd className="text-[10px] font-mono text-gray-500 bg-white/[0.08] px-1.5 py-0.5 rounded">
-                    {isMac ? '⌘B' : '⌃B'}
+                  <kbd className="text-[11px] font-mono text-slate-200 bg-white/[0.08] px-1.5 py-0.5 rounded">
+                    {isMac ? '⌘B' : 'Ctrl B'}
                   </kbd>
                 </>
               )
             }
-          </button>
+          </button>}
         </div>
       </aside>
 
       {/* ── Main content ─────────────────────────────────────── */}
       <main className="flex-1 flex flex-col overflow-hidden min-w-0">
-        <Outlet />
+        <Suspense fallback={<div role="status" className="p-6 text-sm text-slate-500">Loading…</div>}>
+          <Outlet />
+        </Suspense>
       </main>
     </div>
   )

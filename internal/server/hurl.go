@@ -1,38 +1,47 @@
 package server
 
 import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/spinframework/dash/internal/config"
+	"github.com/spinframework/dash/internal/otel"
 	"github.com/spinframework/dash/internal/process"
 )
 
 // HurlTestFile represents a discovered .hurl test file.
 type HurlTestFile struct {
-	Name    string         `json:"name"`
-	Path    string         `json:"path"` // relative to project root
-	Dir     string         `json:"dir"`
-	Content string         `json:"content,omitempty"`
-	LastRun *HurlRunResult `json:"lastRun,omitempty"`
+	Name         string         `json:"name"`
+	ModifiedAtMs int64          `json:"modifiedAtMs"`
+	Path         string         `json:"path"` // relative to project root
+	Dir          string         `json:"dir"`
+	Content      string         `json:"content,omitempty"`
+	LastRun      *HurlRunResult `json:"lastRun,omitempty"`
 }
 
 // HurlRunResult is returned after executing a hurl test.
 type HurlRunResult struct {
 	Success     bool   `json:"success"`
+	Cancelled   bool   `json:"cancelled,omitempty"`
 	Output      string `json:"output"`
 	DurationMs  int64  `json:"durationMs"`
 	StartTimeMs int64  `json:"startTimeMs"`
 	EndTimeMs   int64  `json:"endTimeMs"`
 	File        string `json:"file"`
 	ExitCode    int    `json:"exitCode"`
+	RunID       string `json:"runId"`
+	TraceID     string `json:"traceId"`
 }
 
 // hurlLastRuns stores the most recent run result for each test file path.
@@ -73,7 +82,12 @@ func (s *hurlLastRuns) get(path string) *HurlRunResult {
 // persist writes the last-run map to disk so it survives restarts.
 func (s *hurlLastRuns) persist() {
 	s.mu.RLock()
-	data, err := json.Marshal(s.runs)
+	summaries := make(map[string]HurlRunResult, len(s.runs))
+	for path, result := range s.runs {
+		result.Output = "" // Verbose output can contain request credentials.
+		summaries[path] = result
+	}
+	data, err := json.Marshal(summaries)
 	s.mu.RUnlock()
 	if err != nil {
 		return
@@ -94,7 +108,7 @@ func (s *hurlLastRuns) load() {
 	if err := json.Unmarshal(data, &runs); err != nil {
 		return
 	}
-	// Strip output to keep the file small — we only need status/timing for the dashboard.
+	// Ignore output in files persisted by older dashboard versions.
 	for k, v := range runs {
 		v.Output = ""
 		runs[k] = v
@@ -127,9 +141,10 @@ func discoverHurlFiles(dir string) []HurlTestFile {
 		if strings.HasSuffix(info.Name(), ".hurl") {
 			relPath, _ := filepath.Rel(dir, path)
 			files = append(files, HurlTestFile{
-				Name: info.Name(),
-				Path: relPath,
-				Dir:  filepath.Dir(relPath),
+				Name:         info.Name(),
+				ModifiedAtMs: info.ModTime().UnixMilli(),
+				Path:         relPath,
+				Dir:          filepath.Dir(relPath),
 			})
 		}
 		return nil
@@ -141,10 +156,16 @@ func discoverHurlFiles(dir string) []HurlTestFile {
 }
 
 // runHurlFile executes a single hurl test file and stores the result.
-func runHurlFile(dir, relPath string, variables map[string]string, runner *process.Runner, cfg *config.AppConfig, store *hurlLastRuns) HurlRunResult {
+func runHurlFile(ctx context.Context, dir, relPath string, variables map[string]string, runner *process.Runner, cfg *config.AppConfig, store *hurlLastRuns, traces *otel.Receiver) HurlRunResult {
 	absPath := filepath.Join(dir, relPath)
 
-	args := []string{"--test", "--very-verbose", "--no-color", "--error-format", "long"}
+	// Each file is one trace; its requests explicitly send {{traceparent}}.
+	// The parent span measures the actual Hurl process, including assertions.
+	runID := randomHurlID(16)
+	traceID := randomHurlID(16)
+	spanID := randomHurlID(8)
+	args := []string{"--test", "--very-verbose", "--no-color", "--error-format", "long",
+		"--connect-timeout", "30", "--max-time", "120"}
 
 	addr := runner.ListenAddr()
 	if addr == "" {
@@ -154,17 +175,34 @@ func runHurlFile(dir, relPath string, variables map[string]string, runner *proce
 		args = append(args, "--variable", "base_url="+addr)
 	}
 
-	for k, v := range variables {
-		args = append(args, "--variable", k+"="+v)
+	keys := make([]string, 0, len(variables))
+	for k := range variables {
+		if k != "run_id" && k != "traceparent" { // Reserved: every run must be isolated.
+			keys = append(keys, k)
+		}
 	}
-	args = append(args, absPath)
+	sort.Strings(keys)
+	for _, k := range keys {
+		args = append(args, "--variable", k+"="+variables[k])
+	}
+	args = append(args, "--variable", "run_id="+runID,
+		"--variable", "traceparent=00-"+traceID+"-"+spanID+"-01", absPath)
 
-	cmd := exec.Command("hurl", args...)
+	// Disconnecting the caller stops the process; a lost UI cannot leave a
+	// test running indefinitely. Individual requests also have a 120s limit.
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "hurl", args...)
 	cmd.Dir = dir
 
 	startTime := time.Now()
 	output, err := cmd.CombinedOutput()
 	endTime := time.Now()
+	if ctx.Err() != nil {
+		output = append(output, []byte("\nHurl run stopped: "+ctx.Err().Error()+"\n")...)
+	} else if err != nil && len(output) == 0 {
+		output = []byte(err.Error())
+	}
 
 	exitCode := 0
 	success := true
@@ -179,16 +217,45 @@ func runHurlFile(dir, relPath string, variables map[string]string, runner *proce
 
 	result := HurlRunResult{
 		Success:     success,
+		Cancelled:   !success && ctx.Err() == context.Canceled,
 		Output:      string(output),
 		DurationMs:  endTime.Sub(startTime).Milliseconds(),
 		StartTimeMs: startTime.UnixMilli(),
 		EndTimeMs:   endTime.UnixMilli(),
 		File:        relPath,
 		ExitCode:    exitCode,
+		RunID:       runID,
+		TraceID:     traceID,
 	}
 
-	store.store(relPath, result)
+	if traces != nil {
+		status := "OK"
+		if !success {
+			status = "ERROR"
+		}
+		traces.RecordSpan(otel.Span{
+			TraceID: traceID, SpanID: spanID, Name: "Hurl " + relPath,
+			StartTime: startTime, Duration: result.DurationMs, Status: status,
+			Attrs: map[string]string{"test.run_id": runID, "test.file": relPath, "test.exit_code": fmt.Sprint(exitCode)},
+		})
+	}
+	// Keep parameterized output in the initiating tab only. Hurl's verbose
+	// diagnostics can echo private variables, even when a test fails early.
+	cached := result
+	if len(keys) > 0 {
+		cached.Output = ""
+	}
+	store.store(relPath, cached)
 	return result
+}
+
+// randomHurlID returns a W3C-compatible, non-zero lowercase hex identifier.
+func randomHurlID(bytes int) string {
+	buf := make([]byte, bytes)
+	if _, err := rand.Read(buf); err != nil {
+		panic(err)
+	}
+	return hex.EncodeToString(buf)
 }
 
 // hurlTestsHandler serves GET /api/hurl-tests — discovers all .hurl files in the project.
@@ -217,6 +284,7 @@ func hurlTestsHandler(dir string, store *hurlLastRuns) http.HandlerFunc {
 // hurlFileHandler serves GET/POST /api/hurl-file — reads or writes a .hurl file.
 // Writing (POST) requires allowMutations; reading (GET) is always permitted.
 func hurlFileHandler(dir string, allowMutations bool) http.HandlerFunc {
+	var writeMu sync.Mutex
 	return func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodGet:
@@ -250,8 +318,10 @@ func hurlFileHandler(dir string, allowMutations bool) http.HandlerFunc {
 				return
 			}
 			var req struct {
-				Path    string `json:"path"`
-				Content string `json:"content"`
+				Path       string  `json:"path"`
+				Content    string  `json:"content"`
+				Original   *string `json:"original"`
+				CreateOnly bool    `json:"createOnly"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				jsonErr(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
@@ -277,7 +347,33 @@ func hurlFileHandler(dir string, allowMutations bool) http.HandlerFunc {
 				return
 			}
 
-			if err := os.WriteFile(absPath, []byte(req.Content), 0o644); err != nil {
+			// The editor can remain open while an agent changes the same file.
+			// Compare against the snapshot read by the UI before overwriting it.
+			writeMu.Lock()
+			defer writeMu.Unlock()
+			if req.Original != nil {
+				previous, err := os.ReadFile(absPath)
+				if err != nil || string(previous) != *req.Original {
+					jsonErr(w, http.StatusConflict, "The file changed on disk. Copy your edits before reloading the file.")
+					return
+				}
+			}
+			flags := os.O_WRONLY | os.O_CREATE | os.O_TRUNC
+			if req.CreateOnly {
+				flags |= os.O_EXCL
+			}
+			f, err := os.OpenFile(absPath, flags, 0o644)
+			if os.IsExist(err) {
+				jsonErr(w, http.StatusConflict, "A test with that name already exists. Choose a different name.")
+				return
+			}
+			if err == nil {
+				_, err = f.WriteString(req.Content)
+				if closeErr := f.Close(); err == nil {
+					err = closeErr
+				}
+			}
+			if err != nil {
 				jsonErr(w, http.StatusInternalServerError, "writing file: "+err.Error())
 				return
 			}
@@ -294,7 +390,7 @@ func hurlFileHandler(dir string, allowMutations bool) http.HandlerFunc {
 }
 
 // hurlRunHandler serves POST /api/hurl-run — executes a hurl test file.
-func hurlRunHandler(dir string, runner *process.Runner, cfg *config.AppConfig, store *hurlLastRuns) http.HandlerFunc {
+func hurlRunHandler(dir string, runner *process.Runner, cfg *config.AppConfig, store *hurlLastRuns, traces *otel.Receiver) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			jsonErr(w, http.StatusMethodNotAllowed, "POST required")
@@ -309,6 +405,7 @@ func hurlRunHandler(dir string, runner *process.Runner, cfg *config.AppConfig, s
 
 		var req struct {
 			Path      string            `json:"path"`
+			Original  *string           `json:"original"`
 			Variables map[string]string `json:"variables"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -330,13 +427,21 @@ func hurlRunHandler(dir string, runner *process.Runner, cfg *config.AppConfig, s
 			return
 		}
 
-		result := runHurlFile(dir, req.Path, req.Variables, runner, cfg, store)
+		if req.Original != nil {
+			content, err := os.ReadFile(absPath)
+			if err != nil || string(content) != *req.Original {
+				jsonErr(w, http.StatusConflict, "The file changed on disk. Reload it to review the changes before running.")
+				return
+			}
+		}
+
+		result := runHurlFile(r.Context(), dir, req.Path, req.Variables, runner, cfg, store, traces)
 		jsonOK(w, result)
 	}
 }
 
 // hurlRunAllHandler serves POST /api/hurl-run-all — runs multiple hurl test files sequentially.
-func hurlRunAllHandler(dir string, runner *process.Runner, cfg *config.AppConfig, store *hurlLastRuns) http.HandlerFunc {
+func hurlRunAllHandler(dir string, runner *process.Runner, cfg *config.AppConfig, store *hurlLastRuns, traces *otel.Receiver) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			jsonErr(w, http.StatusMethodNotAllowed, "POST required")
@@ -368,6 +473,9 @@ func hurlRunAllHandler(dir string, runner *process.Runner, cfg *config.AppConfig
 
 		var results []HurlRunResult
 		for _, p := range paths {
+			if r.Context().Err() != nil {
+				break
+			}
 			if !isSafePath(p) {
 				continue
 			}
@@ -375,7 +483,7 @@ func hurlRunAllHandler(dir string, runner *process.Runner, cfg *config.AppConfig
 			if _, err := os.Stat(absPath); os.IsNotExist(err) {
 				continue
 			}
-			result := runHurlFile(dir, p, req.Variables, runner, cfg, store)
+			result := runHurlFile(r.Context(), dir, p, req.Variables, runner, cfg, store, traces)
 			results = append(results, result)
 		}
 

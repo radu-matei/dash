@@ -1,8 +1,6 @@
 // Package config provides types for the Spin application manifest (spin.toml).
 //
-// This file is the canonical Go representation of the Spin v2 manifest format.
-// It mirrors the full specification at https://spinframework.dev/v3/manifest-reference
-// and is the authoritative reference for every field the runtime accepts.
+// These types describe Spin v2 manifests. See https://spinframework.dev/v4/manifest-reference.
 //
 // The types here implement toml.Unmarshaler where a field can hold more than one
 // TOML type (e.g. a trigger route that is either a string or the table
@@ -79,7 +77,7 @@ type ApplicationSection struct {
 
 	// Targets lists the deployment environments this application is designed
 	// for, e.g. ["spin-up:3.2"].
-	Targets []string `toml:"targets"`
+	Targets []TargetEnvironment `toml:"targets"`
 
 	// Trigger holds application-wide trigger defaults (currently only Redis
 	// has an app-wide setting: the default broker address).
@@ -281,7 +279,7 @@ type CronTriggerSpec struct {
 // ─── Trigger component reference ─────────────────────────────────────────────
 
 // TriggerComponent is the `component` field on a trigger entry.
-// It is either the string ID of a named component or an inline component table.
+// It can reference a component by ID or define the component inline.
 //
 // Most manifests use the string form:
 //
@@ -398,7 +396,7 @@ type ComponentSpec struct {
 	Build *BuildConfig `toml:"build"`
 
 	// Targets overrides the application-level targets for this component.
-	Targets []string `toml:"targets"`
+	Targets []TargetEnvironment `toml:"targets"`
 
 	// DependenciesInheritConfiguration controls whether Wasm Component Model
 	// dependencies can invoke Spin APIs with the same permissions as this
@@ -549,10 +547,16 @@ type BuildConfig struct {
 //	[component.cart.dependencies]
 //	"example:calculator/adder" = { registry = "example.com", package = "example:adding-calculator", version = "1.0.0" }
 type ComponentDependency struct {
-	// Registry is the OCI registry host.
-	Registry string `toml:"registry"`
-	// Package is the fully-qualified package name.
-	Package string `toml:"package"`
-	// Version is the SemVer version constraint.
-	Version string `toml:"version"`
+	Name      string `toml:"-" json:"name"`
+	Path      string `toml:"path" json:"path,omitempty"`
+	Component string `toml:"component" json:"component,omitempty"`
+	URL       string `toml:"url" json:"url,omitempty"`
+	Digest    string `toml:"digest" json:"digest,omitempty"`
+	Registry  string `toml:"registry" json:"registry,omitempty"`
+	Package   string `toml:"package" json:"package,omitempty"`
+	Version   string `toml:"version" json:"version,omitempty"`
+	Export    string `toml:"export" json:"export,omitempty"`
+	// Normalized from dependencies_inherit_configuration or inherit_configuration.
+	InheritAll bool     `toml:"-" json:"inheritAll,omitempty"`
+	Inherit    []string `toml:"-" json:"inherit,omitempty"`
 }

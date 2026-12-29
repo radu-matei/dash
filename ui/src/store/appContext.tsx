@@ -9,7 +9,9 @@
  *
  * refresh() forces an immediate re-fetch (used by mutation flows).
  */
-import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { browserAppUrl } from './appUrl'
+import { manifestColors } from '../componentColors'
 import { getApp, type AppInfo } from '../api/client'
 
 const POLL_ACTIVE = 750   // ms — during restart/build cycles
@@ -18,6 +20,8 @@ const POLL_SLOW   = 10_000 // ms — once running and address is known
 
 interface AppContextValue {
   app: AppInfo | null
+  appUrl?: string
+  colors: Map<string, string>
   refresh: () => void
   /** Signal that Spin is restarting — clears listenAddr and fast-polls until it's back. */
   notifyRestart: () => void
@@ -25,7 +29,7 @@ interface AppContextValue {
   notifyBuilding: () => void
 }
 
-const AppCtx = createContext<AppContextValue>({ app: null, refresh: () => {}, notifyRestart: () => {}, notifyBuilding: () => {} })
+const AppCtx = createContext<AppContextValue>({ app: null, colors: new Map(), refresh: () => {}, notifyRestart: () => {}, notifyBuilding: () => {} })
 
 export function AppProvider({ children }: { children: ReactNode }) {
   const [app, setApp] = useState<AppInfo | null>(null)
@@ -46,14 +50,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
           if (ov) {
             const holdExpired = Date.now() >= ov.notBefore
-            if (holdExpired && info.status === 'running') {
+            if (holdExpired || info.status === 'building') {
               overrideRef.current = null
               setApp(info)
             } else {
               const displayStatus = ov.status === 'building' && info.status === 'starting'
                 ? 'restarting' as const
                 : ov.status
-              setApp(prev => prev ? { ...prev, ...info, status: displayStatus } : info)
+              setApp({ ...info, status: displayStatus })
             }
           } else {
             setApp(info)
@@ -97,7 +101,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
     setTick(t => t + 1)
   }, [])
 
-  return <AppCtx.Provider value={{ app, refresh, notifyRestart, notifyBuilding }}>{children}</AppCtx.Provider>
+  const colors = useMemo(() => manifestColors(app?.components ?? []), [app?.components])
+  const display = app?.listenAddr && app.status !== 'running' ? { ...app, listenAddr: undefined } : app
+  const appUrl = browserAppUrl(display?.listenAddr, window.location.hostname)
+  return <AppCtx.Provider value={{ app: display, appUrl, colors, refresh, notifyRestart, notifyBuilding }}>{children}</AppCtx.Provider>
 }
 
 export const useAppStore = () => useContext(AppCtx)

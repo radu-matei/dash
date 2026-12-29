@@ -1,0 +1,35 @@
+spin_manifest_version = 2
+
+[application]
+name = "quote-targets"
+description = "A portable HTTP quote service with a separate target for private pricing."
+targets = ["spin-up@3.6", "containerd-shim-spin@0.28.0", "akamai-functions"]
+
+[[trigger.http]]
+route = "/"
+component = "quotes"
+
+[[trigger.http]]
+route = "/tea"
+component = "quotes"
+
+[[trigger.http]]
+route = "/coffee"
+component = "quotes"
+
+[component.quotes]
+source = "target/wasm32-wasip2/release/quote_targets.wasm"
+allowed_outbound_hosts = ["http://pricing.spin.internal"]
+
+[component.quotes.build]
+command = "cargo build --locked --target wasm32-wasip2 --release"
+watch = ["src/**/*.rs", "Cargo.toml"]
+
+[[trigger.http]]
+route = { private = true }
+component = "pricing"
+
+[component.pricing]
+source = "target/wasm32-wasip2/release/quote_targets.wasm"
+# The private handler uses its own host policy instead of the app targets.
+targets = [{ path = "pricing-host.toml" }]

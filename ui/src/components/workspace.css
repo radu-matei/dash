@@ -1,0 +1,64 @@
+:root {
+  --ink:#102344;
+  --muted:#526782;
+  --line:#dae2ee;
+  --surface:#f7f9fc;
+  --teal:#087465;
+}
+
+.workspace {
+  display:flex; flex-direction:column; min-width:0; height:100%; min-height:0;
+  padding:clamp(16px,2vw,32px); gap:18px; color:var(--ink); container:workspace / inline-size;
+}
+.workspace-header, .workspace-actions, .workspace-title, .search-field {
+  display:flex; align-items:center; gap:8px;
+}
+.workspace-header { flex-wrap:wrap; gap:12px 18px }
+.workspace-actions { margin-left:auto }
+.workspace-title { font-size:25px; letter-spacing:-.04em; font-weight:650; gap:11px }
+.workspace-mark { width:38px; height:38px; display:grid; place-items:center; border-radius:11px; flex:none }
+.workspace-mark[data-tone=teal], .kv-mark { color:#087664; background:#d5f7ef }
+.workspace-mark[data-tone=blue], .db-mark { color:#2166ab; background:#e2eeff }
+.workspace-mark[data-tone=violet] { color:#7043ad; background:#efe8fd }
+.workspace-card {
+  display:flex; flex-direction:column; position:relative; flex:1; min-height:0; min-width:0; background:white;
+  border:1px solid var(--line); border-radius:14px; box-shadow:0 2px 6px #0f244306; overflow:hidden;
+}
+.search-field {
+  height:34px; min-width:0; border:1px solid #d5dfec; background:white; border-radius:8px;
+  padding:0 10px; color:var(--muted); font-size:13px;
+}
+.search-field:focus-within { border-color:#0a8c7a; box-shadow:0 0 0 3px #14a4901a }
+.search-field svg { flex:none }
+.search-field input { outline:none; flex:1; width:0; min-width:0; color:var(--ink); background:transparent; font:inherit }
+.search-field input::placeholder { color:#60748e }
+.search-field input::-webkit-search-cancel-button { display:none }
+.search-field kbd { border:1px solid #dce4ef; color:var(--muted); padding:0 4px; font-size:11px; border-radius:4px }
+.search-field button { padding:6px; border-radius:5px; margin-right:-6px }
+.search-field button:hover { color:var(--ink); background:#edf2f9 }
+@container workspace (width < 685px) {
+  .workspace-header { gap:8px }
+  .workspace-title { font-size:20px; gap:7px }
+  .workspace-mark { width:30px; height:30px; border-radius:8px }
+  .workspace-mark svg { width:16px }
+  .workspace-actions { gap:5px }
+  .workspace-actions .btn-primary { font-size:12px; padding:6px 9px }
+}
+@media (max-width:760px) {
+  .workspace { padding:12px 10px; gap:10px }
+  .workspace-card { border-radius:10px }
+}
+@media (max-height:520px) {
+  .workspace { padding:8px; gap:6px; overflow-y:auto }
+  .workspace-card { min-height:300px }
+}
+
+.component-track { flex:1; min-width:0; position:relative; display:flex; align-items:center; gap:4px; overflow:clip; overflow-clip-margin:4px }
+.component-track .tab-group[aria-hidden=true] { position:absolute; visibility:hidden }
+.component-track .tab:focus-visible { outline-offset:-2px }
+.component-track .dropdown-trigger { width:min(240px,100%); gap:7px }
+.component-track .dropdown-trigger .truncate { flex:1 }
+@media(max-width:600px) {
+  .component-track .tab { padding-inline:10px }
+  .component-track .dropdown-trigger { width:100% }
+}

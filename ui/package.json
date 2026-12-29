@@ -6,12 +6,17 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test": "node --test tests/*.test.mjs"
   },
   "dependencies": {
     "@codemirror/lang-json": "^6.0.2",
     "@codemirror/state": "^6.6.0",
     "@codemirror/view": "^6.40.0",
+    "@dagrejs/dagre": "^1.1.8",
+    "@floating-ui/react": "^0.27.20",
+    "@fontsource-variable/jetbrains-mono": "^6.0.0",
+    "@fontsource-variable/work-sans": "^6.0.0",
     "@iconify-json/simple-icons": "^1.2.73",
     "@iconify/react": "^6.0.2",
     "codemirror": "^6.0.2",
@@ -26,6 +31,7 @@
     "@types/react-dom": "^18.3.5",
     "@vitejs/plugin-react": "^4.3.4",
     "autoprefixer": "^10.4.21",
+    "esbuild": "^0.25.12",
     "postcss": "^8.5.3",
     "tailwindcss": "^3.4.17",
     "typescript": "^5.7.3",

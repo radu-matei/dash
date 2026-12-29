@@ -20,6 +20,7 @@ const (
 	StatusRunning
 	StatusStopped
 	StatusError
+	StatusBuilding
 )
 
 func (s Status) String() string {
@@ -32,6 +33,8 @@ func (s Status) String() string {
 		return "stopped"
 	case StatusError:
 		return "error"
+	case StatusBuilding:
+		return "building"
 	}
 	return "unknown"
 }
@@ -54,8 +57,10 @@ type Runner struct {
 	cmd        *exec.Cmd
 	pgid       int
 	mu         sync.Mutex
-	done       chan struct{}  // closed when the current child process exits
+	done       chan struct{} // closed when the current child process exits
 	status     atomic.Int32
+	building   atomic.Bool
+	restarting atomic.Bool
 	err        atomic.Value // stores the last error string
 	listenAddr atomic.Value // stores the detected "Serving http://..." URL
 }
@@ -132,9 +137,15 @@ func (r *Runner) Stop() {
 // dashboard HTTP server alive. It waits up to 8 s for the old process to exit
 // before force-killing it, then resets state and calls Start().
 func (r *Runner) Restart() error {
+	// Several clients (or repeated shortcuts) can request a restart at once.
+	// Only one caller may replace the child and its completion channel.
+	if !r.restarting.CompareAndSwap(false, true) {
+		return nil
+	}
+	defer r.restarting.Store(false)
 	r.mu.Lock()
 	pgid := r.pgid
-	cmd  := r.cmd
+	cmd := r.cmd
 	done := r.done
 	r.mu.Unlock()
 
@@ -158,15 +169,23 @@ func (r *Runner) Restart() error {
 	}
 
 	// Reset per-run state so the new process starts fresh.
-	// Must store nil (not "") so the pipe() nil-check re-enables address detection.
-	r.listenAddr = atomic.Value{}
+	// API requests can read this address concurrently with a restart.
+	r.listenAddr.Store("")
 	r.err.Store("")
 
 	return r.Start()
 }
 
+// BeginBuild reports a build independently of the child process. The child
+// stops while spin build is running, and stays stopped if the build fails.
+func (r *Runner) BeginBuild() bool { return r.building.CompareAndSwap(false, true) }
+func (r *Runner) EndBuild()        { r.building.Store(false) }
+
 // Status returns the current lifecycle status.
 func (r *Runner) Status() Status {
+	if r.building.Load() {
+		return StatusBuilding
+	}
 	return Status(r.status.Load())
 }
 
@@ -201,7 +220,7 @@ func (r *Runner) pipe(reader io.ReadCloser, stream string, terminal io.Writer) {
 
 		// Detect spin's listen address announcement, e.g.:
 		//   Serving http://127.0.0.1:3000
-		if r.listenAddr.Load() == nil {
+		if r.ListenAddr() == "" {
 			if addr := extractServingAddr(line); addr != "" {
 				r.listenAddr.Store(addr)
 				r.status.Store(int32(StatusRunning))

@@ -1,0 +1,9 @@
+# The private services use local storage and HTTP service chaining.
+[configuration]
+key_value_stores = ["default"]
+sqlite_databases = ["default"]
+ai_models = []
+
+[triggers.http]
+worlds = []
+capabilities = ["local_service_chaining"]

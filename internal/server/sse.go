@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"github.com/spinframework/dash/internal/otel"
 	"net/http"
 	"sync"
 )
@@ -10,10 +11,13 @@ const maxHistory = 5_000
 
 // LogLine is the payload broadcast to SSE clients.
 type LogLine struct {
-	Stream    string `json:"stream"`              // "stdout" | "stderr" | "system" | "component"
-	Component string `json:"component,omitempty"` // set when Stream == "component"
-	SubStream string `json:"subStream,omitempty"` // "stdout" | "stderr" when Stream == "component"
-	Line      string `json:"line"`
+	Stream      string `json:"stream"`              // "stdout" | "stderr" | "system" | "component"
+	Component   string `json:"component,omitempty"` // set when Stream == "component"
+	SubStream   string `json:"subStream,omitempty"` // "stdout" | "stderr" when Stream == "component"
+	Line        string `json:"line"`
+	TimestampMs int64  `json:"timestampMs,omitempty"`
+	TraceID     string `json:"traceId,omitempty"`
+	SpanID      string `json:"spanId,omitempty"`
 }
 
 // Hub manages SSE client connections and broadcasts log lines.
@@ -41,6 +45,14 @@ func (h *Hub) Publish(stream, line string) {
 // PublishComponent publishes a line from a specific component's log file.
 func (h *Hub) PublishComponent(component, subStream, line string) {
 	h.publish(LogLine{Stream: "component", Component: component, SubStream: subStream, Line: line})
+}
+
+// PublishOTel preserves trace context and the original emission time. Logs
+// without a trace ID remain visible globally but cannot be attributed to a test.
+func (h *Hub) PublishOTel(record otel.LogRecord) {
+	h.publish(LogLine{Stream: "component", Component: record.Component,
+		SubStream: record.SubStream, Line: record.Line, TimestampMs: record.Timestamp.UnixMilli(),
+		TraceID: record.TraceID, SpanID: record.SpanID})
 }
 
 func (h *Hub) publish(msg LogLine) {

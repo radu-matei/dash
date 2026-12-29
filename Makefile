@@ -1,4 +1,4 @@
-.PHONY: ui wasm build install clean test vet lint dev
+.PHONY: ui wasm build build-go install clean test vet lint dev
 
 BINARY  := dashboard
 SHA     := $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
@@ -6,11 +6,11 @@ LDFLAGS := -ldflags "-s -w -X github.com/spinframework/dash/cmd.CommitSHA=$(SHA)
 
 # Build the React UI and copy the compiled assets into the Go embed path.
 ui:
-	cd ui && npm install && npm run build
+	cd ui && npm ci --no-fund --no-audit && npm run build
 
 # Build the KV explorer Wasm component and copy into the Go embed path.
 wasm:
-	cd kv-explorer && cargo build --target wasm32-wasip2 --release
+	cd kv-explorer && cargo build --locked --target wasm32-wasip2 --release
 	cp kv-explorer/target/wasm32-wasip2/release/kv_explorer.wasm internal/kvexplorer/wasm/kv_explorer.wasm
 
 # Compile the Go binary (requires ui and wasm to have been built at least once).
@@ -31,9 +31,11 @@ build-go:
 dev:
 	cd ui && npm run dev
 
-# Run Go tests.
+# Run after make ui so Go can embed the UI and Node can load the test modules.
 test:
 	go test ./...
+	cd ui && npm test
+	cd kv-explorer && cargo test --locked
 
 # Run go vet.
 vet:

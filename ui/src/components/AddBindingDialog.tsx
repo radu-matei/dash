@@ -3,6 +3,7 @@ import { AlertCircle, CheckCircle2, Database, Key, Layers, Loader2, X } from 'lu
 import { addBinding, addComponentVariable } from '../api/client'
 import type { ComponentInfo } from '../api/client'
 import { useAppStore } from '../store/appContext'
+import Dropdown from './Dropdown'
 
 interface Props {
   components: ComponentInfo[]
@@ -124,17 +125,10 @@ export default function AddBindingDialog({ components, onClose, onSuccess, initi
 
           {/* Component selector */}
           <div className="space-y-1.5">
-            <label className="text-xs font-semibold text-gray-700 uppercase tracking-wider">Component</label>
-            <select
-              className="input w-full"
-              value={componentId}
-              onChange={e => { setComponentId(e.target.value); reset() }}
-              disabled={busy || !!done}
-            >
-              {components.map(c => (
-                <option key={c.id} value={c.id}>{c.id}</option>
-              ))}
-            </select>
+            <label htmlFor="add-binding-component" className="text-xs font-semibold text-gray-700 uppercase tracking-wider">Component</label>
+            <Dropdown id="add-binding-component" className="w-full" value={componentId}
+              options={components.map(c => c.id)} disabled={busy || !!done}
+              onChange={value => { setComponentId(value); reset() }} />
 
             {/* Existing bindings context badges */}
             {type !== 'variable' && (existingKV.length > 0 || existingSQLite.length > 0) && (
@@ -182,25 +176,16 @@ export default function AddBindingDialog({ components, onClose, onSuccess, initi
           {/* Variable: dropdown of unwired declared vars */}
           {type === 'variable' && (
             <div className="space-y-1.5">
-              <label className="text-xs font-semibold text-gray-700 uppercase tracking-wider">Variable</label>
+              <label htmlFor="add-binding-variable" className="text-xs font-semibold text-gray-700 uppercase tracking-wider">Variable</label>
               {unwiredVarKeys.length === 0 ? (
                 <p className="text-xs text-amber-600 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
                   All declared variables are already wired to this component, or no variables are declared in{' '}
                   <code className="font-mono">[variables]</code> yet.
                 </p>
               ) : (
-                <select
-                  className="input w-full font-mono text-sm"
-                  value={varName}
-                  onChange={e => setVarName(e.target.value)}
-                  disabled={busy || !!done}
-                  autoFocus
-                >
-                  <option value="">Select variable…</option>
-                  {unwiredVarKeys.map(k => (
-                    <option key={k} value={k}>{k}</option>
-                  ))}
-                </select>
+                <Dropdown id="add-binding-variable" className="w-full" value={varName}
+                  onChange={setVarName} disabled={busy || !!done} autoFocus
+                  options={[{ value: '', label: 'Select variable…' }, ...unwiredVarKeys]} />
               )}
             </div>
           )}

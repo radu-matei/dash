@@ -21,6 +21,13 @@ import (
 // Large enough that within a typical local dev session spans never roll off.
 const maxSpans = 10_000
 
+// minValidStartUnixNano is the sanity floor for span start timestamps:
+// 2000-01-01T00:00:00Z in Unix nanoseconds. Anything below it (zero, absent,
+// relative/monotonic values, or seconds mistakenly sent in the nano field)
+// cannot be a real wall-clock time for a local dev session, so we fall back
+// to the time the payload was received and mark the span as estimated.
+const minValidStartUnixNano = 946_684_800_000_000_000
+
 // SpanEvent is a timestamped event attached to a span (OTel span event / Jaeger log).
 type SpanEvent struct {
 	TimeMs int64             `json:"timeMs"`
@@ -30,16 +37,23 @@ type SpanEvent struct {
 
 // Span is a simplified representation of an OTel span for the dashboard UI.
 type Span struct {
-	TraceID   string            `json:"traceId"`
-	SpanID    string            `json:"spanId"`
-	ParentID  string            `json:"parentId,omitempty"`
-	Name      string            `json:"name"`
-	Component string            `json:"component,omitempty"`
-	StartTime time.Time         `json:"startTime"`
-	Duration  int64             `json:"durationMs"` // milliseconds
-	Status    string            `json:"status"`
-	Attrs     map[string]string `json:"attrs,omitempty"`
-	Events    []SpanEvent       `json:"events,omitempty"`
+	TraceID    string            `json:"traceId"`
+	SpanID     string            `json:"spanId"`
+	ParentID   string            `json:"parentId,omitempty"`
+	Name       string            `json:"name"`
+	Kind       string            `json:"kind,omitempty"`
+	Component  string            `json:"component,omitempty"`
+	StartTime  time.Time         `json:"startTime"`
+	Duration   int64             `json:"durationMs"`           // whole milliseconds for existing clients
+	DurationNs int64             `json:"durationNs,omitempty"` // preserve the OTLP precision for fast local handlers
+	Status     string            `json:"status"`
+	Attrs      map[string]string `json:"attrs,omitempty"`
+	Events     []SpanEvent       `json:"events,omitempty"`
+	// TimeEstimated is true when the span arrived with a zero/absent or
+	// implausible start_time_unix_nano and StartTime was substituted with the
+	// time the payload reached the receiver. The UI marks such timestamps as
+	// approximate instead of rendering near-epoch times.
+	TimeEstimated bool `json:"timeEstimated,omitempty"`
 }
 
 // Receiver is a lightweight OTLP/HTTP trace receiver that accepts both
@@ -50,14 +64,15 @@ type Span struct {
 type Receiver struct {
 	mu        sync.RWMutex
 	spans     []Span
+	total     uint64        // append position, including evicted spans
+	changed   chan struct{} // shared notification for readers waiting at the tail
 	forwardTo string
 	client    *http.Client
 }
 
 // NewReceiver creates a new OTel trace receiver.
 // forwardTo is an optional base URL (e.g. "http://localhost:4317") to forward
-// raw OTLP payloads to after storing them locally; empty string disables
-// forwarding.
+// raw OTLP payloads to before local filtering. An empty string disables it.
 func NewReceiver(forwardTo string) *Receiver {
 	r := &Receiver{forwardTo: strings.TrimRight(forwardTo, "/")}
 	if forwardTo != "" {
@@ -73,6 +88,29 @@ func (r *Receiver) Spans() []Span {
 	out := make([]Span, len(r.spans))
 	copy(out, r.spans)
 	return out
+}
+
+// RecordSpan records an operation performed by Dash itself, such as a Hurl
+// test run. Child spans exported by Spin are attached through traceparent.
+func (r *Receiver) RecordSpan(span Span) {
+	r.recordSpans([]Span{span})
+}
+
+func (r *Receiver) recordSpans(spans []Span) {
+	if len(spans) == 0 {
+		return
+	}
+	r.mu.Lock()
+	r.spans = append(r.spans, spans...)
+	if len(r.spans) > maxSpans {
+		r.spans = r.spans[len(r.spans)-maxSpans:]
+	}
+	r.total += uint64(len(spans))
+	if r.changed != nil {
+		close(r.changed)
+		r.changed = nil
+	}
+	r.mu.Unlock()
 }
 
 // HandleOTLP is the HTTP handler for POST /v1/traces.
@@ -98,24 +136,70 @@ func (r *Receiver) HandleOTLP(w http.ResponseWriter, req *http.Request) {
 		go r.forward(r.forwardTo+"/v1/traces", ct, body)
 	}
 
+	received := time.Now()
 	var spans []Span
 	if strings.Contains(ct, "application/x-protobuf") {
-		spans, err = parseOTLPProto(body)
+		spans, err = parseOTLPProto(body, received)
 	} else {
-		spans, err = parseOTLPJSON(body)
+		spans, err = parseOTLPJSON(body, received)
 	}
 
 	// Never return an error to the client — we must not block the Spin app.
 	if err == nil && len(spans) > 0 {
-		r.mu.Lock()
-		r.spans = append(r.spans, spans...)
-		if len(r.spans) > maxSpans {
-			r.spans = r.spans[len(r.spans)-maxSpans:]
+		kept := spans[:0]
+		for _, s := range spans {
+			if isNoiseSpan(s) {
+				continue
+			}
+			if isSQLiteSpan(s) {
+				redactSQLiteSpan(&s)
+			}
+			kept = append(kept, s)
 		}
-		r.mu.Unlock()
+		if len(kept) > 0 {
+			r.recordSpans(kept)
+		}
 	}
 
 	w.WriteHeader(http.StatusOK)
+}
+
+// Ignore isolated connection setup. On a WASI 0.3 worker a client span may
+// have its own trace even when the operation ran during an HTTP request.
+// Retain those operations with their exported IDs and redact SQL as usual.
+func isNoiseSpan(s Span) bool {
+	if s.ParentID != "" {
+		return false
+	}
+	if s.Name == "connect" || strings.HasPrefix(s.Name, "connect ") {
+		return true
+	}
+	return isSQLiteSpan(s) && s.Kind != "client"
+}
+
+func isSQLiteSpan(s Span) bool {
+	return strings.HasPrefix(s.Name, "spin_sqlite.") ||
+		s.Attrs["db.system.name"] == "sqlite" || s.Attrs["db.system"] == "sqlite"
+}
+
+// Older exporters can put SQL in the name, attributes or error events.
+// Retain only fixed metadata for local consumers. The optional OTLP relay
+// sends the original payload independently, before decoding.
+func redactSQLiteSpan(s *Span) {
+	switch s.Name {
+	case "spin_sqlite.open", "spin_sqlite.execute":
+	default:
+		s.Name = "sqlite.query"
+	}
+	attrs := map[string]string{"db.system.name": "sqlite"}
+	if s.Attrs["code.namespace"] == "spin_factor_sqlite::host" {
+		attrs["code.namespace"] = "spin_factor_sqlite::host"
+	}
+	s.Attrs = attrs
+	s.Events = nil
+	// Component may have been copied from an attribute. The enclosing
+	// handler identifies the owning component.
+	s.Component = ""
 }
 
 // forward fires a best-effort POST of body to url, preserving the original
@@ -142,7 +226,10 @@ func (r *Receiver) forward(url, contentType string, body []byte) {
 //
 // We decode the outer wrapper manually using protowire to avoid importing the
 // collector/trace/v1 package which drags in grpc-gateway dependencies.
-func parseOTLPProto(data []byte) ([]Span, error) {
+//
+// received is the wall-clock time the payload arrived; it is used as the
+// fallback StartTime for spans that carry no plausible start timestamp.
+func parseOTLPProto(data []byte, received time.Time) ([]Span, error) {
 	var spans []Span
 	b := data
 	for len(b) > 0 {
@@ -164,7 +251,7 @@ func parseOTLPProto(data []byte) ([]Span, error) {
 			if err := proto.Unmarshal(val, &rs); err != nil {
 				continue
 			}
-			spans = append(spans, resourceSpansToSpans(&rs)...)
+			spans = append(spans, resourceSpansToSpans(&rs, received)...)
 		} else {
 			// Unknown field — skip its value so we stay in sync.
 			n := protowire.ConsumeFieldValue(num, typ, b)
@@ -177,7 +264,7 @@ func parseOTLPProto(data []byte) ([]Span, error) {
 	return spans, nil
 }
 
-func resourceSpansToSpans(rs *tracepb.ResourceSpans) []Span {
+func resourceSpansToSpans(rs *tracepb.ResourceSpans, received time.Time) []Span {
 	component := ""
 	if rs.Resource != nil {
 		component = attrString(rs.Resource.Attributes, "service.name")
@@ -186,9 +273,9 @@ func resourceSpansToSpans(rs *tracepb.ResourceSpans) []Span {
 	var spans []Span
 	for _, ss := range rs.ScopeSpans {
 		for _, s := range ss.Spans {
-			durationMs := int64(0)
+			durationNs := int64(0)
 			if s.EndTimeUnixNano > s.StartTimeUnixNano {
-				durationMs = int64(s.EndTimeUnixNano-s.StartTimeUnixNano) / 1_000_000
+				durationNs = int64(s.EndTimeUnixNano - s.StartTimeUnixNano)
 			}
 
 			attrs := make(map[string]string, len(s.Attributes))
@@ -202,10 +289,8 @@ func resourceSpansToSpans(rs *tracepb.ResourceSpans) []Span {
 			if s.Status != nil && s.Status.Code == tracepb.Status_STATUS_CODE_ERROR {
 				status = "ERROR"
 			}
-			// Spin doesn't always set Status.Code for HTTP errors; infer from the
-			// http.response.status_code attribute (>= 400 → error).
 			if status == "OK" {
-				status = inferHTTPStatus(attrs)
+				status = inferHTTPStatus(attrs, s.Kind)
 			}
 
 			// Trim all-zero parent IDs (root spans).
@@ -235,28 +320,76 @@ func resourceSpansToSpans(rs *tracepb.ResourceSpans) []Span {
 				events = append(events, ev)
 			}
 
+			// Spans occasionally arrive with a zero/absent or relative (e.g.
+			// monotonic-since-process-start) start timestamp. Rendering those
+			// as near-epoch wall-clock times is misleading, so fall back to
+			// the payload arrival time and flag the span as estimated. The
+			// duration is still taken from the end-start delta above, which
+			// remains valid even for relative clocks.
+			startTime := time.Unix(0, int64(s.StartTimeUnixNano))
+			timeEstimated := false
+			if s.StartTimeUnixNano < minValidStartUnixNano {
+				startTime = received
+				timeEstimated = true
+			}
+
 			spans = append(spans, Span{
-				TraceID:   hex.EncodeToString(s.TraceId),
-				SpanID:    hex.EncodeToString(s.SpanId),
-				ParentID:  parentID,
-				Name:      s.Name,
-				Component: spanComponent,
-				StartTime: time.Unix(0, int64(s.StartTimeUnixNano)),
-				Duration:  durationMs,
-				Status:    status,
-				Attrs:     attrs,
-				Events:    events,
+				TraceID:       hex.EncodeToString(s.TraceId),
+				SpanID:        hex.EncodeToString(s.SpanId),
+				ParentID:      parentID,
+				Name:          s.Name,
+				Kind:          spanKind(s.Kind),
+				Component:     spanComponent,
+				StartTime:     startTime,
+				Duration:      durationNs / 1_000_000,
+				DurationNs:    durationNs,
+				Status:        status,
+				Attrs:         attrs,
+				Events:        events,
+				TimeEstimated: timeEstimated,
 			})
 		}
 	}
 	return spans
 }
 
-// inferHTTPStatus returns "ERROR" when the attrs map contains an
-// http.response.status_code >= 400, signalling an HTTP-level error even when
-// the OTel span Status.Code was not explicitly set to ERROR (common with Spin).
-func inferHTTPStatus(attrs map[string]string) string {
-	if code, err := strconv.Atoi(attrs["http.response.status_code"]); err == nil && code >= 400 {
+// Do not infer the role from the presence or absence of a parent. In
+// particular, an outbound client may be the root of its own trace.
+func spanKind(kind tracepb.Span_SpanKind) string {
+	switch kind {
+	case tracepb.Span_SPAN_KIND_INTERNAL:
+		return "internal"
+	case tracepb.Span_SPAN_KIND_SERVER:
+		return "server"
+	case tracepb.Span_SPAN_KIND_CLIENT:
+		return "client"
+	case tracepb.Span_SPAN_KIND_PRODUCER:
+		return "producer"
+	case tracepb.Span_SPAN_KIND_CONSUMER:
+		return "consumer"
+	}
+	return ""
+}
+
+func jsonSpanKind(raw json.RawMessage) tracepb.Span_SpanKind {
+	// OTLP JSON uses numeric enums. Some exporters send protobuf enum names.
+	value := strings.Trim(string(raw), `"`)
+	if n, ok := tracepb.Span_SpanKind_value[value]; ok {
+		return tracepb.Span_SpanKind(n)
+	}
+	n, _ := strconv.ParseInt(value, 10, 32)
+	return tracepb.Span_SpanKind(n)
+}
+
+// A handler returning a validation error can be working as intended. Follow
+// OTel HTTP conventions for 4xx responses unless the exporter reported ERROR.
+func inferHTTPStatus(attrs map[string]string, kind tracepb.Span_SpanKind) string {
+	raw := attrs["http.response.status_code"]
+	if raw == "" {
+		raw = attrs["http.status_code"]
+	}
+	code, _ := strconv.Atoi(raw)
+	if code <= 599 && (code >= 500 || (code >= 400 && kind == tracepb.Span_SPAN_KIND_CLIENT)) {
 		return "ERROR"
 	}
 	return "OK"
@@ -303,7 +436,8 @@ func attrStringKV(kv *commonpb.KeyValue) string {
 }
 
 // parseOTLPJSON parses the OTLP JSON trace export format.
-func parseOTLPJSON(data []byte) ([]Span, error) {
+// received is the fallback StartTime for spans without a plausible timestamp.
+func parseOTLPJSON(data []byte, received time.Time) ([]Span, error) {
 	var root struct {
 		ResourceSpans []struct {
 			Resource struct {
@@ -311,15 +445,16 @@ func parseOTLPJSON(data []byte) ([]Span, error) {
 			} `json:"resource"`
 			ScopeSpans []struct {
 				Spans []struct {
-					TraceID      string   `json:"traceId"`
-					SpanID       string   `json:"spanId"`
-					ParentSpanID string   `json:"parentSpanId"`
-					Name         string   `json:"name"`
-					StartTime    string   `json:"startTimeUnixNano"`
-					EndTime      string   `json:"endTimeUnixNano"`
-					Attributes   []jsonKV `json:"attributes"`
+					TraceID      string          `json:"traceId"`
+					SpanID       string          `json:"spanId"`
+					ParentSpanID string          `json:"parentSpanId"`
+					Kind         json.RawMessage `json:"kind"`
+					Name         string          `json:"name"`
+					StartTime    string          `json:"startTimeUnixNano"`
+					EndTime      string          `json:"endTimeUnixNano"`
+					Attributes   []jsonKV        `json:"attributes"`
 					Status       struct {
-						Code int `json:"code"`
+						Code json.RawMessage `json:"code"`
 					} `json:"status"`
 				} `json:"spans"`
 			} `json:"scopeSpans"`
@@ -337,9 +472,9 @@ func parseOTLPJSON(data []byte) ([]Span, error) {
 			for _, s := range ss.Spans {
 				startNs := parseNano(s.StartTime)
 				endNs := parseNano(s.EndTime)
-				durationMs := int64(0)
+				durationNs := int64(0)
 				if endNs > startNs {
-					durationMs = (endNs - startNs) / 1_000_000
+					durationNs = endNs - startNs
 				}
 				attrs := make(map[string]string, len(s.Attributes))
 				for _, kv := range s.Attributes {
@@ -347,13 +482,15 @@ func parseOTLPJSON(data []byte) ([]Span, error) {
 						attrs[kv.Key] = v
 					}
 				}
-			status := "OK"
-			if s.Status.Code == 2 {
-				status = "ERROR"
-			}
-			if status == "OK" {
-				status = inferHTTPStatus(attrs)
-			}
+				kind := jsonSpanKind(s.Kind)
+				status := inferHTTPStatus(attrs, kind)
+				if code := strings.Trim(string(s.Status.Code), `"`); code == "2" || code == "STATUS_CODE_ERROR" {
+					status = "ERROR"
+				}
+				parentID := strings.ToLower(s.ParentSpanID)
+				if isZeroHex(parentID) {
+					parentID = ""
+				}
 				// Prefer span-level component_id over resource service.name.
 				spanComponent := component
 				if c := attrs["component_id"]; c != "" {
@@ -361,16 +498,27 @@ func parseOTLPJSON(data []byte) ([]Span, error) {
 				} else if c := attrs["component"]; c != "" {
 					spanComponent = c
 				}
+				// Same received-time fallback as the protobuf path: never
+				// surface near-epoch times from zero/relative start stamps.
+				startTime := time.Unix(0, startNs)
+				timeEstimated := false
+				if startNs < minValidStartUnixNano {
+					startTime = received
+					timeEstimated = true
+				}
 				spans = append(spans, Span{
-					TraceID:   s.TraceID,
-					SpanID:    s.SpanID,
-					ParentID:  s.ParentSpanID,
-					Name:      s.Name,
-					Component: spanComponent,
-					StartTime: time.Unix(0, startNs),
-					Duration:  durationMs,
-					Status:    status,
-					Attrs:     attrs,
+					TraceID:       strings.ToLower(s.TraceID),
+					SpanID:        strings.ToLower(s.SpanID),
+					ParentID:      parentID,
+					Name:          s.Name,
+					Kind:          spanKind(kind),
+					Component:     spanComponent,
+					StartTime:     startTime,
+					Duration:      durationNs / 1_000_000,
+					DurationNs:    durationNs,
+					Status:        status,
+					Attrs:         attrs,
+					TimeEstimated: timeEstimated,
 					// JSON format does not include events in this simplified parser.
 				})
 			}

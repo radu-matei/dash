@@ -1,0 +1,12 @@
+.storage-picker, .storage-owners, .storage-owners a { display:flex; align-items:center; gap:8px }
+.storage-picker { color:#566982; font-size:12px; max-width:100% }
+.storage-picker .dropdown-trigger { max-width:min(24vw,300px) }
+.storage-owners { color:#596b85; font-size:12px; max-width:32%; min-width:0; white-space:nowrap }
+.storage-owners a { color:#076f62; font-weight:550; min-width:0; gap:4px }
+.storage-owners a:hover { text-decoration:underline }
+.storage-owners svg { flex-shrink:0 }
+@container workspace (width < 950px) { .storage-owners { display:none } }
+@container workspace (width < 685px) {
+  .storage-picker { order:3; width:100% }
+  .storage-picker .dropdown-trigger { flex:1; max-width:none }
+}

@@ -1,5 +1,6 @@
+import { SearchField } from './Workspace'
 import { useEffect, useState } from 'react'
-import { AlertCircle, Eye, EyeOff, Plus, Search, Settings } from 'lucide-react'
+import { AlertCircle, Eye, EyeOff, Plus, Settings } from 'lucide-react'
 import { getVars, type VarEntry } from '../api/client'
 import AddVariableDialog from './AddVariableDialog'
 
@@ -59,15 +60,8 @@ export default function VarInspector() {
           >
             <Plus className="w-3.5 h-3.5" /> Add Variable
           </button>
-          <div className="relative">
-            <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-gray-400" />
-            <input
-              className="input text-xs py-1 pl-8 h-8 w-56"
-              placeholder="Search variables…"
-              value={search}
-              onChange={e => setSearch(e.target.value)}
-            />
-          </div>
+          <SearchField className="w-56" label="Search variables" value={search} onChange={setSearch} />
+
         </div>
       </div>
 
