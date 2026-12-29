@@ -5,7 +5,11 @@ import { loadModule } from './load-module.mjs'
 const { traceTiming } = await loadModule('src/components/metrics/timing.ts')
 const span = (name, durationMs) => ({ name: 'execute_wasm_component ' + name, durationMs })
 const trace = (startMs, durationMs, extra = {}) => ({
-  startMs, durationMs, components: new Set(['api']), spans: [], ...extra,
+  startMs, durationMs, components: new Set(['api']),
+  spans: extra.responseMs == null ? [] : [{
+    traceId: String(startMs), spanId: 'entry', name: 'GET /', kind: 'server', startTime: new Date(startMs).toISOString(),
+    durationMs: extra.responseMs, attrs: { 'http.request.method': 'GET' },
+  }], ...extra,
 })
 
 test('timing keeps background work separate from HTTP responses, including idle intervals', () => {
@@ -22,9 +26,9 @@ test('timing keeps background work separate from HTTP responses, including idle 
   assert.equal(data.avg, 400 / 3)
   assert.deepEqual(data.comparison[0], { label: 'p50', elapsed: 80, response: 0 })
   assert.deepEqual(data.timeline.data, [
-    { time: 0, total: 2, successful: 2, errors: 0, elapsed: 300, response: 2 },
-    { time: 60000, total: 0, successful: 0, errors: 0, elapsed: null, response: null },
-    { time: 120000, total: 1, successful: 0, errors: 1, elapsed: 80, response: null },
+    { time: 0, incoming: 2, internal: 0, total: 2, successful: 2, errors: 0, elapsed: 300, response: 2 },
+    { time: 60000, incoming: 0, internal: 0, total: 0, successful: 0, errors: 0, elapsed: null, response: null },
+    { time: 120000, incoming: 0, internal: 0, total: 1, successful: 0, errors: 1, elapsed: 80, response: null },
   ])
 })
 

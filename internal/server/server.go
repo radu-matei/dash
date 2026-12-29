@@ -63,6 +63,7 @@ func New(opts Options) (*http.ServeMux, error) {
 	mux.HandleFunc("/api/status", statusHandler(opts.Runner))
 	mux.HandleFunc("GET /api/spin-toml", readSpinTomlHandler(opts.Dir, opts.AllowMutations))
 	mux.HandleFunc("GET /api/wasm", wasmHandler(opts.Cfg, cfgMu))
+	mux.HandleFunc("GET /api/app-size", appSizeHandler(opts.Cfg, cfgMu))
 	mux.HandleFunc("/api/app", appHandler(opts.Cfg, cfgMu, opts.Runner, opts.AllowMutations))
 	mux.HandleFunc("/api/vars", varsHandler(opts.Cfg, cfgMu))
 	mux.HandleFunc("/api/traces", tracesHandler(opts.OTel))

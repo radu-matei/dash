@@ -59,6 +59,7 @@ type ComponentInfo struct {
 	Variables            map[string]string    `json:"variables,omitempty"`
 	Environment          map[string]string    `json:"environment,omitempty"`
 	Files                []FileMount          `json:"files,omitempty"`
+	ExcludeFiles         []string             `json:"-"`
 	Build                *BuildConfig         `json:"build,omitempty"`
 	Triggers             []TriggerInfo        `json:"triggers,omitempty"`
 }
@@ -410,6 +411,7 @@ func extractComponent(id string, dm map[string]interface{}, trigsByComponent map
 		Variables:            vars,
 		Environment:          env,
 		Files:                files,
+		ExcludeFiles:         toStringSlice(dm["exclude_files"]),
 		Build:                build,
 		Triggers:             trigsByComponent[id],
 	}

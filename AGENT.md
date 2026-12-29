@@ -15,6 +15,7 @@ Keep Dash independent of Spin. Work in the dashboard checkout. Read runtime sour
 | Structure | What can this app do? | Manifest declarations, dependencies, triggers and bindings. Keep the variable reference with its service. |
 | Overview → Traffic | What crossed a component or service boundary? | Recorded handlers and observed shared or external services. Count component calls separately from traces and service operations. |
 | Traces → Map | What happened in this trace? | The same call graph, with guest spans and optional host calls grouped on their owning component. |
+| Metrics | How much work did each component handle? | Count incoming requests and each internal hop once, including service chains. Keep trace, request, handler and service counts separate. Derive service totals from the traffic map’s attributed spans. Count opens separately and each batch once. Count each resolved Wasm or mounted file path once in the uncompressed app total. Show shared bytes in each component that uses them. Flag unmeasured sources. Expose sandbox paths and binary basenames without host or cache paths. |
 | Waterfall | In what order, and for how long? | All retained spans with parentage, timing and failures. Preserve hierarchy when filtering to handlers. |
 
 * Follow parent IDs within a single trace to the nearest recorded handler. Keep repeated calls distinct. A mount, permission or Wasm import alone never proves use. Leave missing parents unresolved.

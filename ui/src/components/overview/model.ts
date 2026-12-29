@@ -260,6 +260,7 @@ export interface Invocation {
   component: string
   source?: string
   parentKey?: string
+  requestKey?: string
   /** The client targeted this component's internal hostname. Its caller may be missing. */
   chained?: boolean
   operation: string
@@ -272,14 +273,14 @@ export interface Invocation {
   spanId: string
 }
 
-function targetsComponent(span: Span, component: string) {
+export function targetComponent(span: Span) {
   const attrs = span.attrs ?? {}
   const full = attrs['url.full'] ?? attrs['http.url']
   let host = attrs['server.address']
   if (full) {
-    try { host = new URL(full).hostname } catch { return false }
+    try { host = new URL(full).hostname } catch { return null }
   }
-  return !!host && internalComponent(host) === component
+  return host ? internalComponent(host) : null
 }
 
 // Follow parents within one trace. Spans can arrive out of order.
@@ -315,7 +316,7 @@ export function invocations(spans: Span[], app: AppInfo): Invocation[] {
         request = p
         // A P3 worker can export a separate client trace. Its URL identifies
         // the destination, never the source component or the parent request.
-        chained = client && targetsComponent(p, component)
+        chained = client && targetComponent(p) === component
         publicRoute = !client && !!route &&
           app.triggers.some(t => t.type === 'http' && !t.private && t.component === component && t.route === route)
       }
@@ -327,6 +328,7 @@ export function invocations(spans: Span[], app: AppInfo): Invocation[] {
     const status = attrs['http.response.status_code'] ?? attrs['http.status_code'] ?? http['http.response.status_code'] ?? http['http.status_code']
     calls.push({
       key: s.traceId + '/' + s.spanId, component,
+      requestKey: request && request.traceId + '/' + request.spanId,
       source, parentKey, chained, operation: [method, path].filter(Boolean).join(' ') || 'Handler', status,
       failed: spanFailed(s) || !!(request && spanFailed(request)),
       start: Date.parse(s.startTime), time: s.startTime, duration: s.durationMs, traceId: s.traceId, spanId: s.spanId,

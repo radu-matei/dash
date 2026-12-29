@@ -88,7 +88,10 @@ test('concurrent WASI 0.3 calls keep detached service traces separate from incom
   assert.equal(traces.filter(t => t.clientRoot && t.responseMs == null).length, 3)
   assert.equal(traces.filter(t => t.incomplete && hasHttpRoot(t)).length, 3)
   assert.equal(traceTiming(traces, '').responseP95, 85)
-  assert.equal(traceTiming(traces, 'pricing').responses, 0)
+  const pricing = traceTiming(traces, 'pricing', service)
+  assert.equal(pricing.responses, 3)
+  assert.equal(pricing.responseP95, 42)
+  assert.ok(pricing.requests.every(r => r.internal))
 })
 
 test('a late caller fills in a chain only inside the same trace, even for a public target', () => {

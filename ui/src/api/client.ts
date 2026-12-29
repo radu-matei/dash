@@ -247,6 +247,29 @@ export interface MetricSeries {
   buckets?: HistogramBuckets
 }
 
+export interface SizeBreakdown {
+  wasmBytes: number
+  wasmCount: number
+  fileBytes: number
+  fileCount: number
+  incomplete: boolean
+  sharedBytes: number
+  largestFiles?: { name: string; bytes: number; components: string[] }[]
+}
+
+export interface SizeBinary {
+  name: string
+  bytes: number
+  uses: { component: string; dependency?: string }[]
+}
+
+export interface AppSize extends SizeBreakdown {
+  components?: (SizeBreakdown & { component: string })[]
+  binaries?: SizeBinary[]
+  unavailable?: { component: string; source: string; reason: string }[]
+}
+
+export const getAppSize = (signal?: AbortSignal) => get<AppSize>('/api/app-size', signal)
 export const getOtelMetrics = (signal?: AbortSignal) => get<Record<string, MetricSeries>>('/api/otel-metrics', signal)
 
 // ── Mutations ─────────────────────────────────────────────────────────────────

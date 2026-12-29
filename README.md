@@ -1,6 +1,6 @@
 # Spin Dashboard
 
-`spin dashboard` starts `spin up` and opens [localhost:3001](http://127.0.0.1:3001).
+Spin Dashboard is a CLI plugin for inspecting, testing, and debugging local Spin apps in your browser.
 
 ![The Orders app map showing the HTTP route, components, Wasm dependency, KV store and SQLite database](docs/screenshots/overview.png)
 
@@ -12,6 +12,8 @@ Requires [Spin CLI](https://github.com/spinframework/spin) 4.0+. Run from the di
 spin plugins install dashboard
 spin dashboard
 ```
+
+`spin dashboard` runs your app with `spin up` and opens the dashboard at [localhost:3001](http://127.0.0.1:3001).
 
 Pass dashboard flags before `--` and `spin up` flags after it.
 
@@ -33,7 +35,7 @@ spin plugins install --url https://github.com/radu-matei/dash/releases/download/
 | HTTP Tests | Run individual requests or a suite of `.hurl` files. Inspect responses, assertions and linked traces. |
 | Traces | Search requests, switch between the waterfall, call map and related logs, or compare traces. |
 | Logs | Filter live output by component or severity and open a related trace. |
-| Metrics | Chart request rates, latency and resource usage by component. |
+| Metrics | Break down app size by component, Wasm binary and mounted file. Inspect requests, service calls, latency and runtime measurements. |
 | KV Explorer | Browse, create, update and delete keys. Inspect text, JSON or binary values. |
 | SQLite | Browse local tables, follow foreign keys in the schema diagram and run read-only SQL. |
 

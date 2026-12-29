@@ -64,7 +64,7 @@ export function serviceKind(s: Span): ServiceKind | undefined {
 
 const verbs = new Set([
   'open', 'execute', 'get', 'set', 'delete', 'exists', 'get_keys', 'get_many', 'set_many', 'delete_many',
-  'list_keys', 'increment', 'swap', 'compare_and_swap', 'infer', 'generate_embeddings', 'query', 'publish', 'open_connection',
+  'list_keys', 'current', 'new', 'increment', 'swap', 'compare_and_swap', 'infer', 'generate_embeddings', 'query', 'publish', 'open_connection',
 ])
 
 function operationLabel(s: Span, kind: ServiceKind) {
@@ -73,7 +73,7 @@ function operationLabel(s: Span, kind: ServiceKind) {
     const method = s.attrs?.['http.request.method'] ?? s.attrs?.['http.method'] ?? s.name
     return /^(GET|HEAD|PUT|POST|DELETE|PATCH|OPTIONS|CONNECT|TRACE)$/.test(method) ? method : 'Request'
   }
-  const action = s.name.split('.')[1]
+  const action = s.name.split('.')[1]?.replace(/_async$/, '')
   return verbs.has(action) ? action[0].toUpperCase() + action.slice(1).replace(/_/g, ' ') : 'Operation'
 }
 
