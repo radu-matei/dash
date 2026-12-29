@@ -22,12 +22,12 @@ func TestSQLiteRedactionBeforeStorageAndStreaming(t *testing.T) {
 			Value: &commonpb.AnyValue_StringValue{StringValue: value},
 		}}
 	}
-	rs := &tracepb.ResourceSpans{ScopeSpans: []*tracepb.ScopeSpans{{Spans: []*tracepb.Span{{
+	rs := &tracepb.ResourceSpans{ScopeSpans: []*tracepb.ScopeSpans{{Scope: &commonpb.InstrumentationScope{Name: "spin"}, Spans: []*tracepb.Span{{
 		TraceId: mustHex(t, traceA), SpanId: mustHex(t, spanID), ParentSpanId: mustHex(t, parentID),
 		Name: "SELECT private_value FROM table", StartTimeUnixNano: validStart, EndTimeUnixNano: validStart + 1234567,
 		Status: &tracepb.Status{Code: tracepb.Status_STATUS_CODE_ERROR, Message: "raw error"},
 		Attributes: []*commonpb.KeyValue{
-			attr("db.system.name", "sqlite"),
+			attr("db.system.name", "sqlite"), attr("spin.sqlite.scope", "shared"),
 			attr("code.namespace", "spin_factor_sqlite::host"), attr("sqlite.backend", "/private/db"),
 			attr("query", "SELECT private_value"), attr("parameters", "private"),
 			attr("database", "private"), attr("component_id", "private"),
@@ -36,26 +36,29 @@ func TestSQLiteRedactionBeforeStorageAndStreaming(t *testing.T) {
 			Name: "raw error", Attributes: []*commonpb.KeyValue{attr("exception.message", "private")},
 		}},
 	}}}}}
-	jsonPayload := []byte(fmt.Sprintf(`{"resourceSpans":[{"scopeSpans":[{"spans":[{
+	jsonPayload := []byte(fmt.Sprintf(`{"resourceSpans":[{"scopeSpans":[{"scope":{"name":"private"},"spans":[{
 		"traceId":%q,"spanId":%q,"parentSpanId":%q,"name":"spin_sqlite.execute",
 		"startTimeUnixNano":"%d","endTimeUnixNano":"%d","status":{"code":2},
+		"events":[{"name":"private","attributes":[{"key":"query","value":{"stringValue":"SELECT private"}}]}],
 		"attributes":[
 			{"key":"database","value":{"stringValue":"private"}},
 			{"key":"db.statement","value":{"stringValue":"SELECT private_value"}},
-			{"key":"code.namespace","value":{"stringValue":"private"}}
+			{"key":"code.namespace","value":{"stringValue":"private"}},
+			{"key":"spin.sqlite.scope","value":{"stringValue":"instance"}}
 		]
 	}]}]}]}`, traceA, spanID, parentID, validStart, validStart+1234567))
 	for _, tc := range []struct {
 		contentType string
 		body        []byte
 		name        string
+		scope       string
 		attrs       map[string]string
 	}{
-		{"application/x-protobuf", protoPayload(t, rs), "sqlite.query", map[string]string{
-			"db.system.name": "sqlite", "code.namespace": "spin_factor_sqlite::host",
+		{"application/x-protobuf", protoPayload(t, rs), "sqlite.query", "spin", map[string]string{
+			"db.system.name": "sqlite", "code.namespace": "spin_factor_sqlite::host", "spin.sqlite.scope": "shared",
 		}},
-		{"application/json", jsonPayload, "spin_sqlite.execute", map[string]string{
-			"db.system.name": "sqlite",
+		{"application/json", jsonPayload, "spin_sqlite.execute", "other", map[string]string{
+			"db.system.name": "sqlite", "spin.sqlite.scope": "instance",
 		}},
 	} {
 		t.Run(tc.contentType, func(t *testing.T) {
@@ -73,7 +76,7 @@ func TestSQLiteRedactionBeforeStorageAndStreaming(t *testing.T) {
 			})
 			want := []Span{{
 				TraceID: traceA, SpanID: spanID, ParentID: parentID,
-				Name: tc.name, Attrs: tc.attrs, Status: "ERROR",
+				Name: tc.name, Scope: tc.scope, Attrs: tc.attrs, Status: "ERROR",
 				StartTime: time.Unix(0, int64(validStart)), Duration: 1, DurationNs: 1234567,
 			}}
 			if !reflect.DeepEqual(observed, want) || !reflect.DeepEqual(recv.Spans(), want) {
@@ -86,7 +89,10 @@ func TestSQLiteRedactionBeforeStorageAndStreaming(t *testing.T) {
 func TestSQLiteRedactionOnlyKeepsKnownFields(t *testing.T) {
 	body := []byte(`{"resourceSpans":[{"scopeSpans":[{"spans":[
 		{"name":"spin_sqlite.open","parentSpanId":"a","attributes":[{"key":"database","value":{"stringValue":"private"}}]},
-		{"name":"spin_sqlite.private","parentSpanId":"a","attributes":[{"key":"db.query.text","value":{"stringValue":"private"}}]},
+		{"name":"spin_sqlite.private","parentSpanId":"a","attributes":[
+			{"key":"db.query.text","value":{"stringValue":"private"}},
+			{"key":"spin.sqlite.scope","value":{"stringValue":"instance/private"}}
+		]},
 		{"name":"INSERT private","parentSpanId":"a","attributes":[{"key":"db.system","value":{"stringValue":"sqlite"}}]},
 		{"name":"spin_sqlite.open"},
 		{"name":"application.work","parentSpanId":"a","attributes":[{"key":"query","value":{"stringValue":"unchanged"}}]}

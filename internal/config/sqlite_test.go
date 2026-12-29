@@ -37,7 +37,7 @@ type = "libsql"
 	t.Setenv("RUNTIME_CONFIG_FILE", "")
 	check := func(args []string, want map[string]string) {
 		t.Helper()
-		got, err := SQLiteFiles(app, args)
+		got, err := SQLiteFiles(app, app, args)
 		if err != nil || !maps.Equal(got, want) {
 			t.Errorf("%v: got %v (%v), want %v", args, got, err, want)
 		}
@@ -55,7 +55,7 @@ type = "libsql"
 		check([]string{"--runtime-config-file=" + filepath.Join(external, file)}, nil)
 	}
 	for _, file := range []string{"bad.toml", "missing.toml"} {
-		if files, err := SQLiteFiles(app, []string{"--runtime-config-file", filepath.Join(external, file)}); err == nil || len(files) > 0 {
+		if files, err := SQLiteFiles(app, app, []string{"--runtime-config-file", filepath.Join(external, file)}); err == nil || len(files) > 0 {
 			t.Errorf("unexpected fallback for %s: %v, %v", file, files, err)
 		}
 	}

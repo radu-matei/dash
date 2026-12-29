@@ -43,7 +43,7 @@ source = "target/wasm32-wasip2/release/pricing.wasm"
 command = "cargo build --manifest-path ../composition/Cargo.toml --locked --target wasm32-wasip2 --release --target-dir target -p pricing"
 watch = ["../composition/pricing/src/**/*.rs", "../composition/wit/*.wit"]
 
-# Both WASI P3 handlers come from the reuse example.
+# Quotes and pricing share the same WASI Preview 3 component.
 [[trigger.http]]
 route = { private = true }
 component = "quotes"
@@ -54,8 +54,8 @@ allowed_outbound_hosts = ["http://pricing.spin.internal"]
 key_value_stores = ["default"]
 targets = [{ path = "cafe-host.toml" }]
 [component.quotes.build]
-command = "cargo build --manifest-path ../reuse/Cargo.toml --locked --target wasm32-wasip2 --release --target-dir target"
-watch = ["../reuse/src/**/*.rs", "../reuse/Cargo.toml"]
+command = "cargo build --manifest-path quotes/Cargo.toml --locked --target wasm32-wasip2 --release --target-dir target"
+watch = ["quotes/src/**/*.rs", "quotes/Cargo.toml"]
 
 [[trigger.http]]
 route = { private = true }

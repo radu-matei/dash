@@ -1,7 +1,7 @@
 import { Fragment } from 'react'
 import { ScanSearch, X } from 'lucide-react'
 import type { SpanNode } from './types'
-import { fmtTime, fmtDuration, fmtNs, stripAnsi, KEY_ATTRS, SKIP_ATTRS, spanFailed } from './traceUtils'
+import { fmtTime, fmtDuration, fmtNs, stripAnsi, KEY_ATTRS, SKIP_ATTRS, isGuestSpan, spanFailed } from './traceUtils'
 import CopyButton from '../CopyButton'
 
 export default function SpanDetail({ node, colorMap, effectiveColor, effectiveComponent, onFocus, onClose }: {
@@ -15,7 +15,7 @@ export default function SpanDetail({ node, colorMap, effectiveColor, effectiveCo
   const { span } = node
   const isError = spanFailed(span)
   const color = effectiveColor ?? colorMap.get(span.component ?? '') ?? '#6b7280'
-  const displayComponent = effectiveComponent ?? span.component
+  const displayComponent = effectiveComponent ?? (isGuestSpan(span) ? undefined : span.component)
   const attrs = span.attrs ?? {}
   const keys = [
     ...KEY_ATTRS.filter(k => k in attrs),
@@ -47,6 +47,7 @@ export default function SpanDetail({ node, colorMap, effectiveColor, effectiveCo
       </header>
 
       <div className="trace-span-summary">
+        {span.scope && <span title="OpenTelemetry instrumentation scope">Scope <code>{span.scope}</code></span>}
         {span.kind && <span>Kind <code>{span.kind}</code></span>}
         <span>Start <code>{fmtTime(new Date(span.startTime).getTime())}</code></span>
         <span>Duration <code>{fmtDuration(span.durationMs)}</code></span>
@@ -58,6 +59,10 @@ export default function SpanDetail({ node, colorMap, effectiveColor, effectiveCo
         <span>Span <code>{span.spanId}</code> <CopyButton text={span.spanId} label="Copy span ID" /></span>
         {span.parentId && <span>Parent <code>{span.parentId}</code> <CopyButton text={span.parentId} label="Copy parent ID" /></span>}
       </div>
+
+      {isGuestSpan(span) && effectiveComponent && (
+        <p className="text-[var(--muted)]">Guest is inferred from a non-Spin instrumentation scope inside this component’s handler.</p>
+      )}
 
       {Object.keys(attrs).length > 0 && <>
         <div className="flex gap-3 items-center justify-between flex-wrap">

@@ -1,7 +1,7 @@
 import { useMemo } from 'react'
 import { AlertCircle, Cpu } from 'lucide-react'
 import type { TraceGroup } from './types'
-import { buildTree, fmtDuration, fmtTime, EXEC_WASM_PREFIX, spanComponent, spanFailed } from './traceUtils'
+import { buildTree, fmtDuration, fmtTime, isGuestSpan, isHandlerSpan, spanComponent, spanFailed } from './traceUtils'
 import { deltaText, matchSpanTrees } from './comparison'
 
 function deltaColor(delta: number): string {
@@ -55,7 +55,7 @@ export default function TraceComparison({
               const { span, depth, request } = (a ?? b)!
               const component = spanComponent(span)
               const color = colorMap.get(component) ?? '#64748b'
-              const isExec = span.name.startsWith(EXEC_WASM_PREFIX)
+              const isExec = isHandlerSpan(span)
               const operation = [request?.method, request?.path].filter(Boolean).join(' ')
               const label = isExec ? [component, operation].filter(Boolean).join(' · ') : span.name
               const isError = (a && spanFailed(a.span)) || (b && spanFailed(b.span))
@@ -70,6 +70,7 @@ export default function TraceComparison({
                       {isError ? <AlertCircle aria-label="Error" className="w-3 h-3 text-red-600 shrink-0" />
                        : isExec ? <Cpu className="w-3.5 h-3.5 shrink-0" style={{ color }} />
                        : <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: color }} />}
+                      {isGuestSpan(span) && <span className="badge-purple badge-sm truncate" title="Instrumentation scope">{span.scope}</span>}
                       <span className="truncate" title={label}>{label}</span>
                       {(!a || !b) && <span className="badge-gray shrink-0">Only in {a ? 'A' : 'B'}</span>}
                     </div>

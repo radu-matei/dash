@@ -9,6 +9,9 @@ import { LiveButton, PageTitle } from './Workspace'
 import { fmtTime } from './metrics/format'
 import { metricComponent, runtimeSeries } from './metrics/series'
 import { traceTiming } from './metrics/timing'
+import AppSizeStat from './metrics/AppSizeStat'
+import { operationSamples, serviceSummaries } from './metrics/operations'
+import OperationMetrics from './metrics/OperationMetrics'
 import RuntimeChart from './metrics/RuntimeChart'
 import { TraceStats, TraceCharts } from './metrics/TraceCharts'
 import './observability.css'
@@ -24,6 +27,7 @@ export default function MetricsPage() {
   const [paused, setPaused] = useState(false)
   const [updated, setUpdated] = useState<string>()
   const [error, setError] = useState('')
+  const [refresh, setRefresh] = useState(0)
   const [info, setInfo] = useState(false)
   const scroll = useRef<HTMLDivElement>(null)
   const timing = useRef<HTMLElement>(null)
@@ -65,8 +69,12 @@ export default function MetricsPage() {
     if (component) names.add(component)
     return [...names].sort()
   }, [app, series, component])
-  const traces = useMemo(() => groupTraces(spans, buildRouteMap(app)).filter(t => !isExplorerTrace(t)), [app, spans])
-  const data = useMemo(() => traceTiming(traces, component), [traces, component])
+  const traces = useMemo(() => groupTraces(spans, buildRouteMap(app), app).filter(t => !isExplorerTrace(t)), [app, spans])
+  const retained = useMemo(() => traces.flatMap(t => t.spans), [traces])
+  const data = useMemo(() => traceTiming(traces, component, app), [traces, component, app])
+  const groups = useMemo(() => app && data && operationSamples(retained, app, component, data.requests),
+    [retained, app, component, data])
+  const services = useMemo(() => serviceSummaries(groups?.services ?? []), [groups])
   const cpu = series.some(s => s.name === 'spin.component_cpu_time')
   const permits = series.some(s => s.name === 'outbound_connection_permits_acquired')
   const select = (name: string) => {
@@ -80,7 +88,7 @@ export default function MetricsPage() {
         <PageTitle icon={TrendingUp} tone="violet">Metrics</PageTitle>
         <div className="workspace-actions">
           {updated && <span className="metrics-updated" title="Last successful refresh">Updated {updated}</span>}
-          <button type="button" onClick={() => manual.current?.()} disabled={loading}
+          <button type="button" onClick={() => { manual.current?.(); setRefresh(n => n + 1) }} disabled={loading}
             className="btn-secondary btn-icon" title="Refresh now" aria-label="Refresh now">
             <RefreshCw size={15} />
           </button>
@@ -94,7 +102,11 @@ export default function MetricsPage() {
       </div>}
       <div ref={scroll} className="metrics-scroll" aria-busy={loading}>
         {loading ? <div className="skeleton h-64 rounded-xl" /> : <>
-          {data && <TraceStats data={data} component={component} />}
+          <div className="workspace-card metrics-stats">
+            {data && <TraceStats data={data} component={component} />}
+            <AppSizeStat status={app?.status} refresh={refresh} />
+          </div>
+          {groups && <OperationMetrics key={component} groups={groups} services={services} />}
           <section aria-label="Runtime metrics">
             <div className="metrics-heading">
               <BarChart2 size={17} />
@@ -127,7 +139,7 @@ export default function MetricsPage() {
                 Back to top <ArrowUp size={14} />
               </button>
             </div>
-            {data ? <TraceCharts data={data} component={component} /> :
+            {data ? <TraceCharts data={data} component={component} services={services} /> :
               <div className="workspace-card observability-empty">
                 <Activity /><p>{component ? `No traces for ${component}` : 'Waiting for application traces'}</p>
                 <span>Trace timing appears after Spin records a request.</span>

@@ -225,6 +225,7 @@ func appHandler(cfg *config.AppConfig, cfgMu *sync.RWMutex, runner *process.Runn
 
 		jsonOK(w, map[string]interface{}{
 			"name":              cfg.Name,
+			"manifest":          filepath.Base(cfg.ManifestPath()),
 			"runtime":           cfg.Runtime,
 			"description":       cfg.Description,
 			"status":            runner.Status().String(),
@@ -376,7 +377,7 @@ func addComponentHandler(opts *Options, cfgMu *sync.RWMutex) http.HandlerFunc {
 
 		// Build the `spin add` command. Pass all template parameter values as
 		// --value key=value pairs, and use --accept-defaults for any not supplied.
-		args := []string{"add", "-t", req.Template, req.Name, "--accept-defaults", "--no-vcs"}
+		args := []string{"add", "--file", opts.Cfg.ManifestPath(), "-t", req.Template, req.Name, "--accept-defaults", "--no-vcs"}
 		for k, v := range req.Values {
 			if v != "" {
 				args = append(args, "--value", k+"="+v)
@@ -396,7 +397,7 @@ func addComponentHandler(opts *Options, cfgMu *sync.RWMutex) http.HandlerFunc {
 
 		// For private endpoints, rewrite the placeholder route to { private = true }.
 		if req.Private {
-			if patchErr := config.PatchRouteToPrivate(opts.Dir, req.Name); patchErr != nil {
+			if patchErr := config.PatchRouteToPrivate(opts.Cfg.ManifestPath(), req.Name); patchErr != nil {
 				jsonErr(w, http.StatusInternalServerError,
 					fmt.Sprintf("spin add succeeded but could not patch private route: %v", patchErr))
 				return
@@ -455,7 +456,7 @@ func addVariableHandler(opts *Options, cfgMu *sync.RWMutex) http.HandlerFunc {
 		}
 
 		// PatchAddVariable guards against duplicate keys.
-		if err := config.PatchAddVariable(opts.Dir, req.Name, req.Required, req.DefaultValue, req.Secret); err != nil {
+		if err := config.PatchAddVariable(opts.Cfg.ManifestPath(), req.Name, req.Required, req.DefaultValue, req.Secret); err != nil {
 			jsonErr(w, http.StatusConflict, err.Error())
 			return
 		}
@@ -464,7 +465,7 @@ func addVariableHandler(opts *Options, cfgMu *sync.RWMutex) http.HandlerFunc {
 		// e.g.  token = "{{ api_token }}"
 		varValue := fmt.Sprintf("{{ %s }}", req.Name)
 		for _, compID := range req.ComponentIDs {
-			if err := config.PatchAddComponentVariable(opts.Dir, compID, req.Name, varValue); err != nil {
+			if err := config.PatchAddComponentVariable(opts.Cfg.ManifestPath(), compID, req.Name, varValue); err != nil {
 				// Non-fatal: report but continue with the other components.
 				fmt.Fprintf(os.Stderr, "warning: wiring variable %q to component %q: %v\n", req.Name, compID, err)
 			}
@@ -481,7 +482,7 @@ func addVariableHandler(opts *Options, cfgMu *sync.RWMutex) http.HandlerFunc {
 			wiredMsg = fmt.Sprintf(" Wired to: %s.", strings.Join(req.ComponentIDs, ", "))
 		}
 		jsonOK(w, map[string]string{
-			"message": fmt.Sprintf("Variable %q added to spin.toml.%s Spin is restarting.", req.Name, wiredMsg),
+			"message": fmt.Sprintf("Variable %q added to the manifest.%s Spin is restarting.", req.Name, wiredMsg),
 		})
 	}
 }
@@ -513,13 +514,13 @@ func addBindingHandler(opts *Options, cfgMu *sync.RWMutex) http.HandlerFunc {
 		var patchErr error
 		switch req.Type {
 		case "kv":
-			added, patchErr = config.PatchAddKVBinding(opts.Dir, req.ComponentID, req.StoreName)
+			added, patchErr = config.PatchAddKVBinding(opts.Cfg.ManifestPath(), req.ComponentID, req.StoreName)
 		case "sqlite":
-			added, patchErr = config.PatchAddSQLiteBinding(opts.Dir, req.ComponentID, req.StoreName)
+			added, patchErr = config.PatchAddSQLiteBinding(opts.Cfg.ManifestPath(), req.ComponentID, req.StoreName)
 		case "ai":
-			added, patchErr = config.PatchAddAIBinding(opts.Dir, req.ComponentID, req.StoreName)
+			added, patchErr = config.PatchAddAIBinding(opts.Cfg.ManifestPath(), req.ComponentID, req.StoreName)
 		case "outbound-host":
-			added, patchErr = config.PatchAddOutboundHostBinding(opts.Dir, req.ComponentID, req.StoreName)
+			added, patchErr = config.PatchAddOutboundHostBinding(opts.Cfg.ManifestPath(), req.ComponentID, req.StoreName)
 		default:
 			jsonErr(w, http.StatusBadRequest, `type must be "kv", "sqlite", "ai", or "outbound-host"`)
 			return
@@ -589,7 +590,7 @@ func runBuildAndRestart(opts *Options, label string) {
 	// visibly transitions to non-running during the build.
 	opts.Runner.Stop()
 
-	buildCmd := exec.Command(opts.SpinBin, "build")
+	buildCmd := exec.Command(opts.SpinBin, "build", "--from", opts.Cfg.ManifestPath())
 	buildCmd.Dir = opts.Dir
 	buildCmd.Env = append(os.Environ(), "NO_COLOR=1")
 
@@ -640,52 +641,36 @@ func runBuildAndRestart(opts *Options, label string) {
 	}
 }
 
-// spinTomlHandler handles GET (read raw file) and POST (write + validate + restart).
-func spinTomlHandler(opts *Options, cfgMu *sync.RWMutex) http.HandlerFunc {
+func saveSpinTomlHandler(opts *Options, cfgMu *sync.RWMutex) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		tomlPath := filepath.Join(opts.Dir, "spin.toml")
-
-		switch r.Method {
-		case http.MethodGet:
-			content, err := os.ReadFile(tomlPath)
-			if err != nil {
-				jsonErr(w, http.StatusInternalServerError, "reading spin.toml: "+err.Error())
-				return
-			}
-			jsonOK(w, map[string]string{"content": string(content)})
-
-		case http.MethodPost:
-			var req struct {
-				Content string `json:"content"`
-			}
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-				jsonErr(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
-				return
-			}
-
-			// Validate: must be parseable TOML before touching disk.
-			var tmp interface{}
-			if _, err := toml.NewDecoder(bytes.NewBufferString(req.Content)).Decode(&tmp); err != nil {
-				jsonErr(w, http.StatusUnprocessableEntity, "TOML syntax error: "+err.Error())
-				return
-			}
-
-			if err := os.WriteFile(tomlPath, []byte(req.Content), 0o644); err != nil {
-				jsonErr(w, http.StatusInternalServerError, "writing spin.toml: "+err.Error())
-				return
-			}
-
-			cfgMu.Lock()
-			_ = opts.Cfg.Reload(opts.EnvOverrides, opts.CliOverrides)
-			cfgMu.Unlock()
-
-			go func() { _ = opts.Runner.Restart() }()
-
-			jsonOK(w, map[string]string{"message": "spin.toml saved. Spin is restarting."})
-
-		default:
-			jsonErr(w, http.StatusMethodNotAllowed, "GET or POST required")
+		tomlPath := opts.Cfg.ManifestPath()
+		var req struct {
+			Content string `json:"content"`
 		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			jsonErr(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
+			return
+		}
+
+		// Validate: must be parseable TOML before touching disk.
+		var tmp interface{}
+		if _, err := toml.NewDecoder(bytes.NewBufferString(req.Content)).Decode(&tmp); err != nil {
+			jsonErr(w, http.StatusUnprocessableEntity, "TOML syntax error: "+err.Error())
+			return
+		}
+
+		if err := os.WriteFile(tomlPath, []byte(req.Content), 0o644); err != nil {
+			jsonErr(w, http.StatusInternalServerError, "writing spin.toml: "+err.Error())
+			return
+		}
+
+		cfgMu.Lock()
+		_ = opts.Cfg.Reload(opts.EnvOverrides, opts.CliOverrides)
+		cfgMu.Unlock()
+
+		go func() { _ = opts.Runner.Restart() }()
+
+		jsonOK(w, map[string]string{"message": filepath.Base(tomlPath) + " saved. Spin is restarting."})
 	}
 }
 
@@ -721,9 +706,9 @@ func removeBindingHandler(opts *Options, cfgMu *sync.RWMutex) http.HandlerFunc {
 			err     error
 		)
 		if req.Type == "kv" {
-			removed, err = config.PatchRemoveKVBinding(opts.Dir, req.ComponentID, req.StoreName)
+			removed, err = config.PatchRemoveKVBinding(opts.Cfg.ManifestPath(), req.ComponentID, req.StoreName)
 		} else {
-			removed, err = config.PatchRemoveSQLiteBinding(opts.Dir, req.ComponentID, req.StoreName)
+			removed, err = config.PatchRemoveSQLiteBinding(opts.Cfg.ManifestPath(), req.ComponentID, req.StoreName)
 		}
 		if err != nil {
 			jsonErr(w, http.StatusInternalServerError, err.Error())
@@ -809,7 +794,7 @@ func addComponentVariableHandler(opts *Options, cfgMu *sync.RWMutex) http.Handle
 		}
 
 		varValue := fmt.Sprintf("{{ %s }}", req.VarName)
-		if err := config.PatchAddComponentVariable(opts.Dir, req.ComponentID, req.VarName, varValue); err != nil {
+		if err := config.PatchAddComponentVariable(opts.Cfg.ManifestPath(), req.ComponentID, req.VarName, varValue); err != nil {
 			jsonErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}

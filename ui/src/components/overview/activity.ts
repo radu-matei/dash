@@ -10,7 +10,7 @@ export function callOrigin(call: Invocation) {
   return 'unknown'
 }
 
-// Use the full matching set, even when replay only shows the last 60.
+// Use the full matching set, even when the list only shows the last 60.
 // Neither HTTP attributes nor an absent parent prove that a call was an entry.
 export function callBreakdown(calls: Invocation[]) {
   const traces = new Set<string>()
@@ -91,6 +91,54 @@ export function callPath(byKey: Map<string, Invocation>, selected?: Invocation) 
   return path.reverse()
 }
 
+// Snapshot whole traces so late children of an already visible request
+// cannot enter a fresh window. Check start times as well for batches that
+// were still in flight when the developer started watching.
+export function startWindow(spans: Span[], since = Date.now()) {
+  return { since, known: new Set(spans.map(span => span.traceId)) }
+}
+
+export type TrafficWindow = ReturnType<typeof startWindow>
+
+export function earlierTraces(spans: Span[], window: TrafficWindow) {
+  const prior = new Set(window.known)
+  for (const span of spans) {
+    if (!prior.has(span.traceId) && Date.parse(span.startTime) < window.since) prior.add(span.traceId)
+  }
+  return prior
+}
+
+export function trafficSpans(spans: Span[], window: TrafficWindow | null, trace: string) {
+  if (trace) return spans.filter(s => s.traceId === trace)
+  if (!window) return spans
+  const prior = earlierTraces(spans, window)
+  return spans.filter(s => !prior.has(s.traceId))
+}
+
+// Selecting an entry reveals its entire observed request. For a nested
+// call, show just the route to that occurrence, even for repeated handlers.
+export function requestBranch(calls: Invocation[], path: Invocation[]) {
+  const selected = path[path.length - 1]
+  if (!selected || callOrigin(selected) !== 'entry') return path
+  const children = new Map<string, Invocation[]>()
+  for (const call of calls) {
+    if (!call.parentKey || call.traceId !== selected.traceId) continue
+    const list = children.get(call.parentKey) ?? []
+    list.push(call)
+    children.set(call.parentKey, list)
+  }
+  const branch = [selected]
+  const seen = new Set([selected.key])
+  for (const parent of branch) {
+    for (const child of children.get(parent.key) ?? []) {
+      if (seen.has(child.key)) continue
+      seen.add(child.key)
+      branch.push(child)
+    }
+  }
+  return branch
+}
+
 export function filterCalls(calls: Invocation[], query: string, failures: boolean) {
   const terms = query.toLowerCase().trim().split(/\s+/).filter(Boolean)
   if (!terms.length && !failures) return calls
@@ -112,22 +160,38 @@ export function nextTrace(calls: Invocation[], known: Set<string>) {
   return calls.find(c => !known.has(c.traceId))?.traceId
 }
 
-export function seekCall(recording: Recording, index: number, play = false): Recording {
-  const last = recording.calls.length - 1
-  const position = Math.max(0, Math.min(last, index))
+// The call list renders a bounded window. For an isolated trace, move
+// that window when stepping across its edges without changing the snapshot.
+export function seekCall(recording: Recording, index: number, play = false, isolated = false): Recording {
+  const { mapCalls } = recording
+  let { offset, calls } = recording
+  const last = isolated ? mapCalls.length - 1 : calls.length - 1
+  const position = Math.max(0, Math.min(last, isolated ? offset + index : index))
+  if (isolated && (position < offset || position >= offset + calls.length)) {
+    offset = Math.max(0, Math.min(mapCalls.length - CALL_LIMIT, position - Math.floor(CALL_LIMIT / 2)))
+    calls = mapCalls.slice(offset, offset + CALL_LIMIT)
+  }
   return {
-    ...recording, index: position,
+    ...recording, calls, offset, index: isolated ? position - offset : position,
     mode: !play ? 'paused' : position === last ? 'finished' : 'playing',
   }
 }
 
-export function activityView(calls: Invocation[], recording: Recording | null) {
+export function activityView(calls: Invocation[], recording: Recording | null, trace = '') {
   const steps = recording?.calls ?? calls.slice(-CALL_LIMIT)
   const position = recording?.index ?? steps.length - 1
+  // The feed may happen to contain just one trace. Only explicit isolation
+  // enables playback, starting over when the latest call is selected.
+  const canStep = steps.length > 1 && (!!trace || !!recording)
+  const offset = recording?.offset ?? calls.length - steps.length
+  const mapCalls = recording?.mapCalls ?? calls
+  const controlPosition = trace ? offset + position : position
+  const ended = controlPosition === (trace ? mapCalls : steps).length - 1
+  const playFrom = trace && canStep ? (ended ? 0 : controlPosition) : undefined
   const unseen = recording ? calls.reduce((n, c) => n + Number(!recording.known.has(c.key)), 0) : 0
   return {
-    steps, position, offset: recording?.offset ?? calls.length - steps.length, mapCalls: recording?.mapCalls ?? calls, current: steps[position], unseen,
-    mode: recording?.mode ?? 'live', live: !recording,
+    steps, position, offset, mapCalls, current: steps[position], unseen, controlPosition, ended,
+    mode: recording?.mode ?? 'live', live: !recording, canStep, playFrom,
   }
 }
 

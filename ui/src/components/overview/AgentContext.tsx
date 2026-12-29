@@ -9,10 +9,15 @@ export default function AgentContext({ data, close }: { data: AgentSnapshot; clo
   const content = json ? JSON.stringify(data, null, 2) : formatBrief(data)
   return <>
     <InspectorHeader title="Agent context" icon={<ClipboardList size={20} />} close={close} closeLabel="Close preview">
-      Application snapshot and investigation guide
+      Spin app snapshot and dashboard API guide
     </InspectorHeader>
     <div className="p-5 max-sm:p-3 flex flex-col gap-4 min-h-0 flex-1 overflow-y-auto">
-      <p className="text-sm text-slate-600">Both formats include read-only commands.{data.guide.dashboard && <> Review the local dashboard address <code className="text-teal-800">{data.guide.dashboard}</code> before sharing.</>} Variable values, request URLs, payloads and logs are omitted.</p>
+      <p className="text-sm text-slate-600">
+        Both formats include read-only API queries{data.guide.dashboard
+          ? <> for <code className="text-teal-800">{data.guide.dashboard}</code></>
+          : <> for the agent to run on the dashboard host</>}.
+        {' '}JSON adds navigation links and detailed call data. Variable values, request URLs, payloads and logs are omitted.
+      </p>
       <div className="flex items-center justify-between flex-wrap gap-2">
         <div className="tab-group" role="group" aria-label="Context format">
           {['Brief', 'JSON'].map(label => {

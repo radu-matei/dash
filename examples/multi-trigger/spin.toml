@@ -1,0 +1,35 @@
+spin_manifest_version = 2
+
+[application]
+name = "multi-trigger"
+description = "Read the latest Redis message over HTTP using Spin's default key-value store."
+
+[variables]
+redis_url = { default = "redis://127.0.0.1:6379" }
+
+[[trigger.redis]]
+address = "{{ redis_url }}"
+channel = "dash.messages"
+component = "subscriber"
+
+[component.subscriber]
+source = "target/wasm32-wasip2/release/subscriber.wasm"
+key_value_stores = ["default"]
+[component.subscriber.build]
+command = "cargo build --locked --target wasm32-wasip2 --release -p subscriber"
+watch = ["subscriber/src/**/*.rs", "subscriber/Cargo.toml", "Cargo.toml"]
+
+[[trigger.http]]
+route = "/"
+component = "inbox"
+
+[[trigger.http]]
+route = "/latest"
+component = "inbox"
+
+[component.inbox]
+source = "target/wasm32-wasip2/release/inbox.wasm"
+key_value_stores = ["default"]
+[component.inbox.build]
+command = "cargo build --locked --target wasm32-wasip2 --release -p inbox"
+watch = ["src/**/*.rs", "Cargo.toml"]

@@ -9,6 +9,9 @@ func TestIsNoiseSpan(t *testing.T) {
 		want bool
 	}{
 		{"parentless connect", Span{Name: "connect"}, true},
+		{"Spin setup", Span{Name: "connect", Scope: "spin"}, true},
+		{"guest root", Span{Name: "connect", Scope: "my.app"}, false},
+		{"guest SQLite root", Span{Name: "spin_sqlite.execute", Scope: "my.app"}, false},
 		{"parentless connect with detail", Span{Name: "connect sqlite"}, true},
 		{"parented connect kept", Span{Name: "connect", ParentID: "abc"}, false},
 		{"parentless sqlite open", Span{Name: "spin_sqlite.open"}, true},

@@ -24,7 +24,12 @@
   display: flex; align-items: center; gap: 9px; width: 100%; min-height: 34px;
   padding: 7px 10px; text-align: left; border-radius: 7px;
 }
+.dropdown-item[data-divider=true] { position: relative; margin-top: 9px }
+.dropdown-item[data-divider=true]::before {
+  content: ''; position: absolute; top: -5px; inset-inline: 5px; border-top: 1px solid var(--line);
+}
 .dropdown-item .dropdown-label { flex: 1; min-width: 0; overflow-wrap: anywhere }
+.dropdown-label small { display: block; margin-top: 2px; color: #526785; font-size: 12px; font-weight: 400 }
 .dropdown-item svg { flex: none; color: #627592 }
 .dropdown-item[aria-selected=true] { background: #e8faf6; color: #006a5d; font-weight: 580 }
 .dropdown-item[aria-selected=true] svg { color: currentColor }

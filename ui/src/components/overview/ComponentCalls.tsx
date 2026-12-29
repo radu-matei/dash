@@ -4,7 +4,7 @@ import { fmtDuration, fmtTime } from '../traces/traceUtils'
 import type { Invocation } from './model'
 
 // Surface evidence from the same calls as the map, including a paused view.
-export default function ComponentCalls({ calls, scope }: { calls: Invocation[]; scope: string }) {
+export default function ComponentCalls({ calls, scope, since }: { calls: Invocation[]; scope: string; since?: number }) {
   if (calls.length === 0) return null
   const failures = calls.filter(c => c.failed)
   const detached = calls.filter(c => c.chained && !c.source).length
@@ -17,7 +17,7 @@ export default function ComponentCalls({ calls, scope }: { calls: Invocation[]; 
   return (
     <section className="bg-white rounded-xl border border-slate-200 text-xs overflow-hidden">
       <div className="flex items-center px-3 py-2.5 gap-2">
-        <h3 className="font-semibold text-sm">{scope}</h3>
+        <h3 className="font-semibold text-sm">{since ? 'Calls since ' + fmtTime(since).slice(0, 8) : scope}</h3>
         <span className="text-slate-500 tabular-nums">{calls.length}</span>
         {failures.length > 0 && <span className="badge-red ml-auto">{failures.length} failed</span>}
       </div>

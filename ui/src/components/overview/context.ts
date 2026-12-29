@@ -10,6 +10,7 @@ const traceID = (id?: string) => /^[a-f0-9]{32}$/i.test(id ?? '') ? id : undefin
 const spanID = (id?: string) => /^[a-f0-9]{16}$/i.test(id ?? '') ? id : undefined
 const status = (s?: string) => s && /^[1-5]\d{2}$/.test(s) ? Number(s) : undefined
 const HANDLERS = 24
+const entryName = (source?: string) => source?.startsWith('trigger:') ? safeName(source.slice(8)).toUpperCase() : undefined
 
 export function agentSnapshot(app: AppInfo, calls: Invocation[],
   selected?: Invocation, trace = '', spans: Span[] = [], filtered = false,
@@ -30,7 +31,7 @@ export function agentSnapshot(app: AppInfo, calls: Invocation[],
   })
   const ids = new Set(app.components.map(c => c.id))
   const id = traceID(trace || selected?.traceId)
-  const detail = id ? groupTraces(spans.filter(s => s.traceId === id), buildRouteMap(app))[0] : undefined
+  const detail = id ? groupTraces(spans.filter(s => s.traceId === id), buildRouteMap(app), app)[0] : undefined
   const errors = detail ? detail.spans.filter(spanFailed) : []
   const related = id ? calls.filter(c => c.traceId === id) : []
   const focus = options.focus && ids.has(options.focus) ? safeName(options.focus) : undefined
@@ -44,13 +45,13 @@ export function agentSnapshot(app: AppInfo, calls: Invocation[],
   const handlers = related.slice(offset, offset + HANDLERS).map((call, i) => {
     const caller = call.source?.startsWith('component:') ? call.source.slice('component:'.length) : ''
     return {
-      order: i + offset + 1, caller: ids.has(caller) ? safeName(caller) : call.source === 'trigger:http' ? 'HTTP' : undefined,
+      order: i + offset + 1, caller: ids.has(caller) ? safeName(caller) : entryName(call.source),
       component: safeName(call.component), spanId: spanID(call.spanId), durationMs: call.duration,
       status: status(call.status), failed: call.failed,
     }
   })
   return {
-    application: safeName(app.name), status: app.status,
+    application: safeName(app.name), status: app.status, guide,
     scope: trace ? 'trace' : 'application', focus, filtered, handlers: calls.length,
     failedHandlers: calls.filter(c => c.failed).length,
     trace: id ? {
@@ -62,7 +63,7 @@ export function agentSnapshot(app: AppInfo, calls: Invocation[],
         return { spanId: spanID(s.spanId), component: ids.has(name) ? safeName(name) : undefined, durationMs: s.durationMs }
       }),
       path: path.length ? {
-        entry: path[0].source === 'trigger:http' ? 'HTTP' : undefined,
+        entry: entryName(path[0].source),
         omitted: Math.max(0, path.length - HANDLERS),
         steps: path.slice(-HANDLERS).map(c => ({
           component: safeName(c.component), spanId: spanID(c.spanId), durationMs: c.duration, failed: c.failed,
@@ -70,7 +71,7 @@ export function agentSnapshot(app: AppInfo, calls: Invocation[],
       } : undefined,
       matchingHandlers: related.length, handlers,
     } : undefined,
-    components, guide,
+    components,
   }
 }
 
@@ -79,9 +80,10 @@ export type AgentSnapshot = ReturnType<typeof agentSnapshot>
 export function formatBrief(data: AgentSnapshot) {
   const { trace, components, guide } = data
   const lines = [`Spin application ${data.application} (${data.status})`,
-    guide.purpose, guide.dashboard ? 'Dashboard ' + guide.dashboard : 'Use the local dashboard origin for the paths below.',
-    guide.handling, '', ...(data.focus ? ['Focused component ' + data.focus] : []),
-    `${data.filtered ? 'Matching' : 'Retained'} handlers: ${data.handlers} (${data.failedHandlers} failed)${data.scope === 'trace' ? ' in this trace' : ''}`]
+    guide.purpose, guide.handling, '', guide.shell, ...guide.commands, '', 'Investigating a Spin app']
+  guide.steps.forEach((step, i) => lines.push(`${i + 1}. ${step}`))
+  lines.push('', 'Snapshot', ...(data.focus ? ['Focused component ' + data.focus] : []),
+    `${data.filtered ? 'Matching' : 'Retained'} handlers: ${data.handlers} (${data.failedHandlers} failed)${data.scope === 'trace' ? ' in this trace' : ''}`)
   if (trace) {
     lines.push('', 'Trace ID ' + trace.traceId)
     if (trace.selectedSpanId) lines.push('Selected span ' + trace.selectedSpanId)
@@ -95,13 +97,6 @@ export function formatBrief(data: AgentSnapshot) {
       lines.push(`Failed spans ${trace.failedSpanCount}`)
       for (const e of trace.firstErrors) lines.push(`- ${e.component ?? 'Span'} · ${fmtDuration(e.durationMs)} ${e.spanId ?? ''}`)
     }
-    if (trace.handlers.length) {
-      lines.push('', `Handler start order (${trace.handlers.length} of ${trace.matchingHandlers})`)
-      for (const h of trace.handlers) {
-        const mark = h.spanId && h.spanId === trace.selectedSpanId ? ' ← selected' : ''
-        lines.push(`${h.order}. ${h.caller ? h.caller + ' → ' : ''}${h.component} · ${fmtDuration(h.durationMs)}${h.status ? ' · HTTP ' + h.status : ''}${h.failed ? ' · failed' : ''}${mark}`)
-      }
-    }
   }
   lines.push('', 'Components')
   for (const c of components) {
@@ -113,12 +108,5 @@ export function formatBrief(data: AgentSnapshot) {
     if (c.sqliteDatabases) fields.push(`${c.sqliteDatabases} SQLite binding${c.sqliteDatabases === 1 ? '' : 's'}`)
     lines.push('- ' + fields.join(' · '))
   }
-  lines.push('', 'How to investigate in Spin Dashboard')
-  guide.steps.forEach((step, i) => lines.push(`${i + 1}. ${step}`))
-  lines.push('', 'Open in the dashboard')
-  for (const [label, path] of Object.entries(guide.links)) {
-    if (path) lines.push('- ' + label[0].toUpperCase() + label.slice(1) + '  ' + path)
-  }
-  lines.push('', guide.shell, ...guide.commands)
   return lines.join('\n')
 }

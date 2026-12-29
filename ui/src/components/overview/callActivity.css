@@ -12,6 +12,7 @@
 .call-mode.playing { color: #255fae; background: #e6f1ff }
 .call-hint, .call-empty { color: #586986 }
 .call-actions { gap: 7px; margin-left: auto }
+.call-actions:empty { display: none }
 .call-actions button { white-space: nowrap }
 .call-empty { border-top: 1px solid #edf1f7; padding-block: 16px }
 .call-rows {
@@ -97,12 +98,10 @@
   .call-filter button { min-height: 18px }
 }
 
-.call-header > .call-longest, .call-small { display: none }
+.call-header > .call-longest { display: none }
 @container map (width < 950px) {
   .call-header > .call-longest { display: inline-flex; gap: 4px; align-items: center; margin-left: auto; font-size: 12px; font-weight: 550; color: var(--teal) }
 }
 @container map (width < 560px) {
-  .call-small { display: inline }
-  .call-wide { display: none }
   .call-actions .btn-sm { flex-grow: 1; justify-content: center; padding-inline: 5px }
 }

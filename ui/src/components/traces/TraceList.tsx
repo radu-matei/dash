@@ -42,7 +42,7 @@ const PAGE_SIZE = 300
 
 export default function TraceList({
   traces, calls, selected, colorMap, compFilter, maxDuration,
-  onSelect, compareSelection,
+  onSelect, mapLink, compareSelection,
 }: {
   traces: TraceGroup[]
   calls: Map<string, number>
@@ -51,6 +51,7 @@ export default function TraceList({
   compFilter: string
   maxDuration: number
   onSelect: (traceId: string | null) => void
+  mapLink?: (traceId: string) => string
   compareSelection?: [string, string] | null
 }) {
   const help = useId()
@@ -130,13 +131,13 @@ export default function TraceList({
           const components = <Components trace={t} colorMap={colorMap} compFilter={compFilter} />
           const count = calls.get(t.traceId) ?? 0
           const label = count === 1 ? 'call' : 'calls'
-          const callLink = count > 0 && <Link className="trace-call-link"
-            to={'/app?' + new URLSearchParams({ trace: t.traceId })}
+          const callLink = count > 0 && (mapLink ? <Link className="trace-call-link"
+            to={mapLink(t.traceId)}
             onClick={e => e.stopPropagation()} tabIndex={t.traceId === current ? 0 : -1}
-            title={`Show ${count} component ${label} on the traffic map`}
+            title={`Show ${count} component ${label} on the trace map`}
             aria-label={`Show ${count} component ${label} on the map for trace ${t.traceId.slice(0, 8)}`}>
             <Workflow size={13} />{count}<span> {label}</span>
-          </Link>
+          </Link> : <span>{count} {label}</span>)
           return (
             <tr
               key={t.traceId}

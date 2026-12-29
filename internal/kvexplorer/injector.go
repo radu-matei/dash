@@ -17,15 +17,6 @@ import (
 //go:embed wasm/kv_explorer.wasm
 var embeddedWasm embed.FS
 
-const (
-	manifestFile = ".dash_manifest.toml"
-	wasmFile     = ".dash_kv_explorer.wasm"
-
-	// ExplorerRoute is the HTTP route prefix where the KV explorer component
-	// is mounted inside the Spin app.
-	ExplorerRoute = "/internal/kv-explorer"
-)
-
 // CollectKVStores returns all unique KV store names referenced across all
 // components in the config, sorted alphabetically.
 func CollectKVStores(cfg *config.AppConfig) []string {
@@ -43,16 +34,36 @@ func CollectKVStores(cfg *config.AppConfig) []string {
 	return stores
 }
 
-// InjectManifest creates a temporary Spin manifest that includes the original
-// spin.toml content plus an injected KV explorer component with access to all
-// the given stores. The embedded Wasm binary is written to a dotfile next to
-// spin.toml so that the Spin runtime can load it.
-//
-// Returns the path to the temp manifest (for use with spin up --from).
-func InjectManifest(dir string, stores []string) (string, error) {
-	original, err := os.ReadFile(filepath.Join(dir, "spin.toml"))
+// Manifest owns only the temporary files created by this dashboard. Keep them
+// beside the source so Spin resolves components, mounts and .spin normally.
+type Manifest struct {
+	Source string
+	path   string
+	wasm   string
+}
+
+func (m *Manifest) prepareFile(path *string, pattern string, data []byte) error {
+	if *path == "" {
+		f, err := os.CreateTemp(filepath.Dir(m.Source), pattern)
+		if err != nil {
+			return err
+		}
+		*path = f.Name()
+		if err := f.Close(); err != nil {
+			return err
+		}
+	}
+	return os.WriteFile(*path, data, 0600)
+}
+
+// Prepare returns the single path for spin up --from, including after edits.
+func (m *Manifest) Prepare(stores []string) (string, error) {
+	if len(stores) == 0 {
+		return m.Source, nil
+	}
+	original, err := os.ReadFile(m.Source)
 	if err != nil {
-		return "", fmt.Errorf("reading spin.toml: %w", err)
+		return "", fmt.Errorf("reading manifest: %w", err)
 	}
 
 	// Write the embedded Wasm to disk so Spin can load it.
@@ -60,8 +71,7 @@ func InjectManifest(dir string, stores []string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("reading embedded wasm: %w", err)
 	}
-	wasmPath := filepath.Join(dir, wasmFile)
-	if err := os.WriteFile(wasmPath, wasmData, 0o644); err != nil {
+	if err := m.prepareFile(&m.wasm, ".dash_kv_explorer-*.wasm", wasmData); err != nil {
 		return "", fmt.Errorf("writing wasm file: %w", err)
 	}
 
@@ -83,35 +93,18 @@ key_value_stores = [%s]
 [[trigger.http]]
 route = "/internal/kv-explorer/..."
 component = "dash-kv-explorer"
-`, wasmFile, strings.Join(quoted, ", "))
+`, filepath.Base(m.wasm), strings.Join(quoted, ", "))
 
-	manifestPath := filepath.Join(dir, manifestFile)
-	content := string(original) + injection
-	if err := os.WriteFile(manifestPath, []byte(content), 0o644); err != nil {
+	if err := m.prepareFile(&m.path, ".dash_manifest-*.toml", append(original, injection...)); err != nil {
 		return "", fmt.Errorf("writing temp manifest: %w", err)
 	}
-
-	return manifestPath, nil
+	return m.path, nil
 }
 
-// ManifestPath returns the path to the temp manifest for the given project dir.
-func ManifestPath(dir string) string {
-	return filepath.Join(dir, manifestFile)
-}
-
-// CopyManifest writes a plain copy of spin.toml to the temp manifest path
-// (no KV explorer injection). Used when no KV stores exist yet so that
-// --from always has a valid target.
-func CopyManifest(dir string) error {
-	original, err := os.ReadFile(filepath.Join(dir, "spin.toml"))
-	if err != nil {
-		return fmt.Errorf("reading spin.toml: %w", err)
+func (m *Manifest) Cleanup() {
+	for _, path := range []string{m.path, m.wasm} {
+		if path != "" {
+			os.Remove(path)
+		}
 	}
-	return os.WriteFile(filepath.Join(dir, manifestFile), original, 0o644)
-}
-
-// Cleanup removes the temporary manifest and wasm file.
-func Cleanup(dir string) {
-	os.Remove(filepath.Join(dir, manifestFile))
-	os.Remove(filepath.Join(dir, wasmFile))
 }

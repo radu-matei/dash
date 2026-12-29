@@ -6,10 +6,11 @@ import { createPortal } from 'react-dom'
 import { useNavigate } from 'react-router-dom'
 import {
   Activity, ArrowDown, ArrowUp, CornerDownLeft, Box, Braces, Database, ExternalLink, Globe,
-  Hammer, Key, KeyRound, type LucideIcon, Plus, RefreshCw, ScrollText,
+  FileText, Hammer, Key, KeyRound, type LucideIcon, Plus, RefreshCw, ScrollText,
   Search, Sparkles, Trash2, X, Zap,
 } from 'lucide-react'
 import { navigation } from './navigation'
+import EditSpinTomlModal from './EditSpinTomlModal'
 import { outboundHost } from './overview/model'
 import { useAppStore } from '../store/appContext'
 import { useLogStore } from '../store/logContext'
@@ -68,7 +69,8 @@ function CommandPaletteInner({ isOpen, onClose, onOpen }: {
   onOpen: () => void
 }) {
   const navigate = useNavigate()
-  const { app, appUrl, notifyRestart, notifyBuilding } = useAppStore()
+  const { app, appUrl, refresh, notifyRestart, notifyBuilding } = useAppStore()
+  const [manifest, setManifest] = useState(false)
   const { clear: clearLogs } = useLogStore()
   const busy = app?.status === 'restarting' || app?.status === 'building'
   const [query, setQuery] = useState('')
@@ -184,6 +186,10 @@ function CommandPaletteInner({ isOpen, onClose, onOpen }: {
       id: 'open', category: 'action', label: 'Open App', description: appUrl.replace(/^https?:\/\//, ''),
       Icon: ExternalLink, onSelect: () => window.open(appUrl, '_blank', 'noopener'),
     })
+    if (app) out.push({
+      id: 'manifest', category: 'action', label: (app.allowMutations ? 'Edit ' : 'View ') + (app.manifest || 'spin.toml'),
+      description: 'Application manifest', Icon: FileText, onSelect: () => setManifest(true),
+    })
     if (app?.allowMutations) out.push(
       { id: 'add-component', category: 'action', label: 'Add Component', description: 'Start from a template', Icon: Plus, onSelect: go('/app?dialog=add-component') },
       { id: 'add-variable', category: 'action', label: 'Add Variable', description: 'Declare an application variable', Icon: Key, onSelect: go('/app?dialog=add-variable') },
@@ -225,6 +231,7 @@ function CommandPaletteInner({ isOpen, onClose, onOpen }: {
     }
   }
 
+  if (manifest) return <EditSpinTomlModal canEdit={!!app?.allowMutations} onClose={() => setManifest(false)} onSaved={refresh} />
   if (!isOpen) return null
   const count = matches.length
   return createPortal(

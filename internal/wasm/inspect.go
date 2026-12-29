@@ -73,9 +73,9 @@ func New() *Inspector {
 	return i
 }
 
-// Mirror spin-loader's cache lookup for a pinned source (including the data
+// CachedPath mirrors spin-loader's cache lookup for a pinned source (including the data
 // fallback). Never use a URL, package name or unvalidated digest as a path.
-func (i *Inspector) cachedPath(digest string) string {
+func (i *Inspector) CachedPath(digest string) string {
 	hash, ok := strings.CutPrefix(digest, "sha256:")
 	if !ok || i.registry == "" || len(hash) != 64 {
 		return ""
@@ -113,7 +113,7 @@ func (i *Inspector) Inspect(ctx context.Context, path, digest string) Result {
 		return r.fail("error", "Inspection timed out. Try again.")
 	}
 	if path == "" || digest != "" {
-		path = i.cachedPath(digest)
+		path = i.CachedPath(digest)
 		if path == "" {
 			return r.fail("remote", "This source is remote. Inspection requires a local file or a pinned binary in Spin’s default cache.")
 		}

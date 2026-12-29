@@ -1,7 +1,7 @@
 import { dependencyInfo } from './dependencies'
 import type { ServiceKind } from './trafficServices'
-import type { OverviewVariable, AppInfo, ComponentInfo, Span } from '../../api/client'
-import { EXEC_WASM_PREFIX, appHandler, handlerRequest, isHttpClientSpan, isHttpServerSpan, spanFailed, startDeltaMs } from '../traces/traceUtils'
+import type { OverviewVariable, AppInfo, ComponentInfo, Span, TriggerInfo } from '../../api/client'
+import { isGuestSpan, isHandlerSpan, appHandler, messageCalls, messageTarget, handlerRequest, isHttpClientSpan, isHttpServerSpan, spanFailed, startDeltaMs } from '../traces/traceUtils'
 
 // Never interpolate a secret into a label, tooltip or accessible name.
 export function variableValue(variable: OverviewVariable) {
@@ -12,7 +12,11 @@ export function variableValue(variable: OverviewVariable) {
 
 export function componentRole(c: ComponentInfo, components?: ComponentInfo[]) {
   const triggers = c.triggers ?? []
-  if (triggers.some(t => t.type === 'http' && !t.private)) return 'Public HTTP'
+  const publicTypes = [...new Set(triggers.filter(t => !t.private).map(t => t.type))]
+  if (publicTypes.length > 1) return 'Multiple triggers'
+  if (publicTypes[0] === 'http') return 'Public HTTP'
+  if (publicTypes[0] === 'redis') return 'Redis subscriber'
+  if (publicTypes[0]) return publicTypes[0].toUpperCase() + ' trigger'
   if (triggers.length && triggers.every(t => t.private)) return 'Private'
   if (!triggers.length && components?.some(parent => parent.dependencies?.some(d => d.component === c.id))) return 'Wasm dependency'
   return 'Component'
@@ -79,6 +83,10 @@ export function variableRefs(value: string) {
   return Array.from(value.matchAll(variablePattern), m => m[1])
 }
 
+export function triggerVariables(trigger: TriggerInfo) {
+  return [...new Set([trigger.address, trigger.channel, trigger.route].flatMap(value => variableRefs(value ?? '')))]
+}
+
 export function usesVariable(c: ComponentInfo, name: string) {
   return Object.values(c.variables ?? {}).some(v => variableRefs(v).includes(name)) ||
     !!c.allowedOutboundHosts?.some(h => variableRefs(h).includes(name))
@@ -116,6 +124,7 @@ export interface MapNode {
   detail: string
   selection: Selection | { kind: 'dependency'; componentId: string } | { kind: 'activity'; service: ServiceKind }
   hostRefs?: string[]
+  hostRows?: number
 }
 
 export interface Connection { from: string; to: string; imports?: string[] }
@@ -139,6 +148,11 @@ export function applicationGraph(app: AppInfo, services: boolean, variables: boo
     const detail = routes.length === 1 ? t.route || t.channel || t.address || 'Trigger' : `${routes.length} triggers`
     nodes.set(id, { id, name: t.type.toUpperCase(), detail, selection: { kind: 'trigger-group', triggerType: t.type } })
     connect(id, componentNode(t.component))
+    if (variables) for (const varName of triggerVariables(t)) {
+      const key = 'variable:' + varName
+      nodes.set(key, { id: key, name: varName, detail: 'Variable', selection: { kind: 'variable', varName } })
+      connect(id, key)
+    }
   }
   for (const c of app.components) {
     const id = componentNode(c.id)
@@ -259,6 +273,7 @@ export interface Invocation {
   component: string
   source?: string
   parentKey?: string
+  requestKey?: string
   /** The client targeted this component's internal hostname. Its caller may be missing. */
   chained?: boolean
   operation: string
@@ -271,14 +286,14 @@ export interface Invocation {
   spanId: string
 }
 
-function targetsComponent(span: Span, component: string) {
+export function targetComponent(span: Span) {
   const attrs = span.attrs ?? {}
   const full = attrs['url.full'] ?? attrs['http.url']
   let host = attrs['server.address']
   if (full) {
-    try { host = new URL(full).hostname } catch { return false }
+    try { host = new URL(full).hostname } catch { return null }
   }
-  return !!host && internalComponent(host) === component
+  return host ? internalComponent(host) : null
 }
 
 // Follow parents within one trace. Spans can arrive out of order.
@@ -286,19 +301,34 @@ export function invocations(spans: Span[], app: AppInfo): Invocation[] {
   const ids = new Set(app.components.map(c => c.id))
   const index = new Map(spans.map(s => [s.traceId + '/' + s.spanId, s]))
   const calls: Invocation[] = []
+  const messages = messageCalls(spans, app)
   for (const s of spans) {
-    const component = appHandler(s, ids)
+    const delivery = messages.get(s.traceId + '/' + s.spanId)
+    const component = delivery ?? appHandler(s, ids)
     if (!component) continue
-    let source: string | undefined
+    let source = delivery ? 'trigger:' + s.attrs?.['messaging.system'] : undefined
     let parentKey: string | undefined
     const parent = (p: Span) => p.parentId ? index.get(p.traceId + '/' + p.parentId) : undefined
     let request: Span | undefined
     const visited = new Set([s.spanId])
     let publicRoute = false
     let chained = false
-    for (let p = parent(s); p && !visited.has(p.spanId); p = parent(p)) {
+    for (let p = delivery ? undefined : parent(s); p && !visited.has(p.spanId); p = parent(p)) {
       visited.add(p.spanId)
-      if (p.name.startsWith(EXEC_WASM_PREFIX)) {
+      if (isGuestSpan(p)) continue
+      if (p.kind === 'consumer') {
+        const key = p.traceId + '/' + p.spanId
+        const subscriber = messages.get(key)
+        if (subscriber) {
+          source = componentNode(subscriber)
+          parentKey = key
+        } else {
+          const target = messageTarget(p, app)
+          if (target?.component === component) source = 'trigger:' + target.type
+        }
+        break
+      }
+      if (isHandlerSpan(p)) {
         const caller = appHandler(p, ids)
         if (caller) {
           source = componentNode(caller)
@@ -313,7 +343,7 @@ export function invocations(spans: Span[], app: AppInfo): Invocation[] {
         request = p
         // A P3 worker can export a separate client trace. Its URL identifies
         // the destination, never the source component or the parent request.
-        chained = client && targetsComponent(p, component)
+        chained = client && targetComponent(p) === component
         publicRoute = !client && !!route &&
           app.triggers.some(t => t.type === 'http' && !t.private && t.component === component && t.route === route)
       }
@@ -325,7 +355,9 @@ export function invocations(spans: Span[], app: AppInfo): Invocation[] {
     const status = attrs['http.response.status_code'] ?? attrs['http.status_code'] ?? http['http.response.status_code'] ?? http['http.status_code']
     calls.push({
       key: s.traceId + '/' + s.spanId, component,
-      source, parentKey, chained, operation: [method, path].filter(Boolean).join(' ') || 'Handler', status,
+      requestKey: request && request.traceId + '/' + request.spanId,
+      source, parentKey, chained, operation: [method, path].filter(Boolean).join(' ') ||
+        (source?.startsWith('trigger:') && source !== 'trigger:http' ? 'Receive message' : 'Handler'), status,
       failed: spanFailed(s) || !!(request && spanFailed(request)),
       start: Date.parse(s.startTime), time: s.startTime, duration: s.durationMs, traceId: s.traceId, spanId: s.spanId,
     })

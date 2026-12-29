@@ -15,8 +15,7 @@ import (
 //
 // Returns an error if the variable already exists (duplicate TOML keys are
 // invalid and would break spin up).
-func PatchAddVariable(dir, name string, required bool, defaultValue string, secret bool) error {
-	path := dir + "/spin.toml"
+func PatchAddVariable(path, name string, required bool, defaultValue string, secret bool) error {
 	content, err := os.ReadFile(path)
 	if err != nil {
 		return fmt.Errorf("reading spin.toml: %w", err)
@@ -52,8 +51,7 @@ func PatchAddVariable(dir, name string, required bool, defaultValue string, secr
 // This wires an application variable so the component can read it via the SDK.
 //
 // Returns an error if the component doesn't exist or the key is already bound.
-func PatchAddComponentVariable(dir, componentID, varKey, varValue string) error {
-	path := dir + "/spin.toml"
+func PatchAddComponentVariable(path, componentID, varKey, varValue string) error {
 	content, err := os.ReadFile(path)
 	if err != nil {
 		return fmt.Errorf("reading spin.toml: %w", err)
@@ -122,46 +120,45 @@ func PatchAddComponentVariable(dir, componentID, varKey, varValue string) error 
 // PatchAddKVBinding adds storeName to the key_value_stores array for the
 // given component in spin.toml. Returns (true, nil) when added, (false, nil)
 // when the binding was already present.
-func PatchAddKVBinding(dir, componentID, storeName string) (bool, error) {
-	return patchStoreBinding(dir, componentID, "key_value_stores", storeName)
+func PatchAddKVBinding(path, componentID, storeName string) (bool, error) {
+	return patchStoreBinding(path, componentID, "key_value_stores", storeName)
 }
 
 // PatchAddSQLiteBinding adds dbName to the sqlite_databases array for the
 // given component in spin.toml.
-func PatchAddSQLiteBinding(dir, componentID, dbName string) (bool, error) {
-	return patchStoreBinding(dir, componentID, "sqlite_databases", dbName)
+func PatchAddSQLiteBinding(path, componentID, dbName string) (bool, error) {
+	return patchStoreBinding(path, componentID, "sqlite_databases", dbName)
 }
 
 // PatchAddAIBinding adds modelName to the ai_models array for the given
 // component in spin.toml.
-func PatchAddAIBinding(dir, componentID, modelName string) (bool, error) {
-	return patchStoreBinding(dir, componentID, "ai_models", modelName)
+func PatchAddAIBinding(path, componentID, modelName string) (bool, error) {
+	return patchStoreBinding(path, componentID, "ai_models", modelName)
 }
 
 // PatchAddOutboundHostBinding adds hostPattern to the allowed_outbound_hosts
 // array for the given component in spin.toml.
-func PatchAddOutboundHostBinding(dir, componentID, hostPattern string) (bool, error) {
-	return patchStoreBinding(dir, componentID, "allowed_outbound_hosts", hostPattern)
+func PatchAddOutboundHostBinding(path, componentID, hostPattern string) (bool, error) {
+	return patchStoreBinding(path, componentID, "allowed_outbound_hosts", hostPattern)
 }
 
 // PatchRemoveKVBinding removes storeName from the key_value_stores array for
 // the given component. Returns (true, nil) when removed, (false, nil) when
 // the name was not present.
-func PatchRemoveKVBinding(dir, componentID, storeName string) (bool, error) {
-	return patchRemoveStoreBinding(dir, componentID, "key_value_stores", storeName)
+func PatchRemoveKVBinding(path, componentID, storeName string) (bool, error) {
+	return patchRemoveStoreBinding(path, componentID, "key_value_stores", storeName)
 }
 
 // PatchRemoveSQLiteBinding removes dbName from the sqlite_databases array for
 // the given component.
-func PatchRemoveSQLiteBinding(dir, componentID, dbName string) (bool, error) {
-	return patchRemoveStoreBinding(dir, componentID, "sqlite_databases", dbName)
+func PatchRemoveSQLiteBinding(path, componentID, dbName string) (bool, error) {
+	return patchRemoveStoreBinding(path, componentID, "sqlite_databases", dbName)
 }
 
 // patchRemoveStoreBinding removes name from an inline array field inside a
 // [component.<id>] section. Returns (true, nil) when removed, (false, nil)
 // when name was not present.
-func patchRemoveStoreBinding(dir, componentID, field, name string) (bool, error) {
-	path := dir + "/spin.toml"
+func patchRemoveStoreBinding(path, componentID, field, name string) (bool, error) {
 	content, err := os.ReadFile(path)
 	if err != nil {
 		return false, fmt.Errorf("reading spin.toml: %w", err)
@@ -218,7 +215,7 @@ func patchRemoveStoreBinding(dir, componentID, field, name string) (bool, error)
 // removeFromTOMLArray removes name from the inline TOML array in line.
 // Returns (newLine, changed, nowEmpty).
 func removeFromTOMLArray(line, name string) (string, bool, bool) {
-	openIdx  := strings.Index(line, "[")
+	openIdx := strings.Index(line, "[")
 	closeIdx := strings.LastIndex(line, "]")
 	if openIdx < 0 || closeIdx < 0 || closeIdx <= openIdx {
 		return line, false, false
@@ -262,8 +259,7 @@ func removeFromTOMLArray(line, name string) (string, bool, bool) {
 // patchStoreBinding is the shared implementation for KV and SQLite binding.
 // It returns (true, nil) when the binding was added, (false, nil) when it was
 // already present (no-op), and (false, err) on failure.
-func patchStoreBinding(dir, componentID, field, name string) (added bool, err error) {
-	path := dir + "/spin.toml"
+func patchStoreBinding(path, componentID, field, name string) (added bool, err error) {
 	content, err := os.ReadFile(path)
 	if err != nil {
 		return false, fmt.Errorf("reading spin.toml: %w", err)
@@ -349,7 +345,7 @@ func patchComponentListField(content, header, field, name string) (string, bool,
 
 	if fieldIdx >= 0 {
 		fieldLine := lines[fieldIdx]
-		openIdx  := strings.Index(fieldLine, "[")
+		openIdx := strings.Index(fieldLine, "[")
 		closeIdx := strings.LastIndex(fieldLine, "]")
 
 		if openIdx >= 0 && closeIdx > openIdx {
@@ -512,8 +508,7 @@ func appendToTOMLArray(line, name string) (string, bool) {
 // placeholder route.  The function uses a two-pass approach: first it locates
 // all [[trigger.http]] block ranges, then within the matching block it replaces
 // the route line in-place, preserving all surrounding formatting.
-func PatchRouteToPrivate(dir, componentID string) error {
-	path := dir + "/spin.toml"
+func PatchRouteToPrivate(path, componentID string) error {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return fmt.Errorf("reading spin.toml: %w", err)

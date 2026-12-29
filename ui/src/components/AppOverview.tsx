@@ -44,7 +44,7 @@ import ComponentCalls from './overview/ComponentCalls'
 import { ComponentTargets, Dependencies, DependencyConsumers } from './overview/Composition'
 import WasmShape from './wasm/WasmShape'
 import RuntimeBoard, { useRuntime } from './overview/Runtime'
-import { componentRole, outboundHost, selectionFromParams, selectionParams, usesVariable, variableRefs, variableValue, type ComponentPanel, type Selection } from './overview/model'
+import { componentRole, outboundHost, selectionFromParams, selectionParams, triggerVariables, usesVariable, variableRefs, variableValue, type ComponentPanel, type Selection } from './overview/model'
 import AgentContext from './overview/AgentContext'
 import { agentSnapshot, type AgentSnapshot } from './overview/context'
 
@@ -333,6 +333,7 @@ function DetailPane({
 
         {app && <DependencyConsumers component={c} components={app.components} onSelect={onSelect} />}
         <ComponentCalls calls={history.graphCalls.filter(call => call.component === c.id)}
+          since={history.filtered ? undefined : history.since}
           scope={history.filtered ? 'Calls on this path' : trace ? 'Calls in this trace' : 'Retained calls'} />
 
         {bindingError && <p role="alert" className="text-red-700 text-sm">{bindingError}</p>}
@@ -503,7 +504,7 @@ const SOURCE_BADGE: Record<string, string> = {
   '--variable':   'badge-green',
 }
 const SOURCE_LABEL: Record<string, string> = {
-  'spin.toml':    'spin.toml default',
+  'spin.toml':    'Manifest default',
   '.env':         '.env file',
   'SPIN_VARIABLE':'Environment variable',
   '--variable':   'CLI flag',
@@ -538,6 +539,8 @@ function VariablePane({
   }, [revealed, varName, !!vars])
 
   const usedBy = components.filter(c => usesVariable(c, varName))
+  const triggerTypes = [...new Set(components.flatMap(c => c.triggers ?? [])
+    .filter(t => triggerVariables(t).includes(varName)).map(t => t.type))]
 
   return (
     <div className="inspector-body">
@@ -581,8 +584,10 @@ function VariablePane({
         )}
 
         {/* Used by */}
-        {usedBy.length > 0 && (
-          <PaneSection title="Used by" Icon={Package} count={usedBy.length}>
+        {(usedBy.length > 0 || triggerTypes.length > 0) && (
+          <PaneSection title="Used by" Icon={Package} count={usedBy.length + triggerTypes.length}>
+            {triggerTypes.map(type => <InfoRow key={'trigger:' + type} Icon={getTriggerMeta(type).icon}
+              main={getTriggerMeta(type).label + ' trigger'} onClick={() => onSelect({ kind: 'trigger-group', triggerType: type })} />)}
             {usedBy.map(c => {
               const binding = Object.values(c.variables ?? {}).find(v => variableRefs(v).includes(varName))
                 ?? c.allowedOutboundHosts?.find(h => variableRefs(h).includes(varName))
@@ -609,7 +614,7 @@ function VariablePane({
           </PaneSection>
         )}
 
-        {usedBy.length === 0 && (
+        {usedBy.length === 0 && triggerTypes.length === 0 && (
           <div className="flex items-center gap-2 text-xs text-slate-500 italic">
             <AlertCircle className="w-3.5 h-3.5 shrink-0" />
             Not wired to any component yet.
@@ -917,6 +922,8 @@ function TriggerPane({
                 )}
               </div>
 
+              {triggerVariables(t).map(varName => <InfoRow key={varName} Icon={Braces} main={varName}
+                sub="Application variable" onClick={() => onSelect({ kind: 'variable', varName })} />)}
               {/* Component — clickable to open detail pane */}
               <button
                 className="w-full flex items-center gap-2 px-3 py-2 text-left hover:bg-slate-50 transition-colors"
@@ -999,6 +1006,7 @@ export default function AppOverview() {
   const components  = app?.components    ?? []
   const triggers    = app?.triggers      ?? []
   const canMutate   = app?.allowMutations ?? false
+  const manifestName = app?.manifest || 'spin.toml'
 
   // Resolve selected component object for the detail pane.
   const selectedComponent = selected?.kind === 'component'
@@ -1033,13 +1041,10 @@ export default function AppOverview() {
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            {canMutate ? (
-              <button className="btn-secondary" onClick={() => setShowEditToml(true)}><FileText size={15} />spin.toml</button>
-            ) : (
-              <span className="hidden sm:inline-flex items-center gap-1.5 text-slate-500 text-xs mr-1" title="Start the dashboard with --allow-edits to edit spin.toml">
-                <Lock size={13} />Manifest locked
-              </span>
-            )}
+            <button className="btn-secondary" onClick={() => setShowEditToml(true)}
+              aria-haspopup="dialog" title={canMutate ? 'Edit ' + manifestName : 'View ' + manifestName + ' (read-only)'}>
+              {canMutate ? <FileText size={15} /> : <Lock size={14} />}<span className="truncate max-w-48">{manifestName}</span>
+            </button>
             {canMutate && <ActionMenu className="btn-accent text-xs" title="Add a component, variable, or service binding"
               actions={[
                 { icon: Package, label: 'Component', run: () => setShowAddComp(true) },
@@ -1061,9 +1066,9 @@ export default function AppOverview() {
                 aria-label="More restart options" title="More restart options"
                 actions={[{ icon: Hammer, label: 'Build & Restart', run: () => restart(true) }]} />
             </div>
-            <button className="btn-primary" onClick={() => setSummary(agentSnapshot(app, history.mapCalls, history.current, trace, runtime.spans, history.filtered,
+            <button className="btn-primary" onClick={() => setSummary(agentSnapshot(app, history.mapCalls, history.live ? undefined : history.current, trace, runtime.spans, history.filtered || !!history.since,
                 { origin: window.location.origin, focus: history.focus, path: history.path }))}
-              title="Preview application context for a coding agent">
+              title="Preview Spin app details and dashboard API commands for a coding agent">
               <ClipboardList size={15} />Agent context
             </button>
           </div>
@@ -1174,6 +1179,7 @@ export default function AppOverview() {
       )}
       {showEditToml && (
         <EditSpinTomlModal
+          canEdit={canMutate}
           onClose={() => setShowEditToml(false)}
           onSaved={() => { refresh(); }}
         />

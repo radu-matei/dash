@@ -3,8 +3,9 @@ import assert from 'node:assert/strict'
 import { loadModule } from './load-module.mjs'
 
 const {
-  buildTree, buildRouteMap, focusCall, groupTraces, handlerOrdinals, handlerRequest,
+  buildTree, buildRouteMap, waterfallRows, focusCall, groupTraces, handlerOrdinals, handlerRequest,
   traceSummary, spanFailed, isExplorerTrace, matchesSpan, fmtDuration, startDeltaMs,
+  traceCallCounts, isGuestSpan, isHandlerSpan, isHttpClientSpan, isHttpServerSpan, hasHttpRoot, flattenTree, waterfallComponents,
 } = await loadModule('src/components/traces/traceUtils.ts')
 const { matchSpanTrees, deltaText } = await loadModule('src/components/traces/comparison.ts')
 
@@ -105,6 +106,33 @@ test('focus fits the actual subtree including early and late children, excluding
   assert.equal(trace.responseMs, 3)
   assert.equal(trace.durationMs, 405)
   assert.equal(focusCall(buildTree([{ ...root, durationMs: 0 }])[0]).durationMs, 0)
+})
+
+test('handler rows preserve visible callers through hidden spans and repeated calls', () => {
+  const entry = span(2, 1, 50, 'execute_wasm_component ingress', {}, 1)
+  const client = span(3, 2, 45, 'HTTP client', { 'url.path': '/process' }, 2)
+  const first = span(4, 3, 40, 'execute_wasm_component worker', {}, 3)
+  const second = span(5, 4, 15, 'execute_wasm_component worker', attrs, 2)
+  const queue = span(6, 9, 2, 'execute_wasm_component queue', {}, 8)
+  const wrapper = span(7, 5, 25, 'runtime', {}, 4)
+  const inner = span(8, 6, 21, 'client', {}, 7)
+  const partial = span(9, 7, 3, 'execute_wasm_component queue', {}, 99)
+  const tree = buildTree([root, second, entry, queue, first, client, wrapper, inner, partial])
+  const collapsed = new Set([entry.spanId])
+  const rows = waterfallRows(tree, true, collapsed)
+  assert.deepEqual(rows.map(({ node, guides }) => [node.span, guides]), [
+    [entry, []], [first, [true]], [queue, [true, false]], [second, [false]], [partial, []],
+  ])
+  assert.equal(rows[1].node.request.path, '/process')
+  assert.deepEqual([...handlerOrdinals(rows.map(row => row.node))], [[first.spanId, '1/2'], [second.spanId, '2/2']])
+  assert.deepEqual(waterfallRows([rows[1].node], true).map(row => row.guides), [[], [false]])
+  // Switching back keeps the original collapse state. Search still reaches
+  // hidden descendants with all their original ancestors.
+  assert.deepEqual(waterfallRows(tree, false, collapsed).map(row => row.node.span), [root, entry, partial])
+  const match = waterfallRows(tree, false).find(row => row.node.span === queue)
+  assert.equal(match.node, rows[2].node)
+  assert.equal(match.guides.length, 6)
+  assert.equal(match.node.depth, 6)
 })
 
 test('handler occurrence counters are scoped to component, method and path', () => {
@@ -219,4 +247,67 @@ test('manifest colors stay distinct across views even when component hashes coll
   const colors = manifestColors(ids)
   assert.equal(new Set(colors.values()).size, ids.length)
   assert.deepEqual(manifestColors(ids.reverse()), colors)
+})
+
+test('standalone scopes remain searchable without claiming a Spin HTTP root, client or component', () => {
+  const guest = {
+    ...span(4, 1, 3, 'canary operation', {
+      ...root.attrs, component_id: 'ingress', 'url.path': '/canary', 'code.namespace': 'spin_trigger_http::server',
+    }), kind: 'server', scope: 'example.Worker',
+  }
+  assert.equal(isGuestSpan(guest), true)
+  assert.equal(matchesSpan(guest, 'example.worker'), true)
+  assert.equal(isHttpServerSpan(guest), false)
+  const client = { ...guest, kind: 'client', name: 'spin_outbound_http.send_request' }
+  assert.equal(isHttpClientSpan(client), false)
+  for (const item of [guest, client, { ...guest, parentId: 'missing' }]) {
+    const [trace] = groupTraces([item], routes)
+    assert.equal(hasHttpRoot(trace), false)
+    assert.equal(trace.clientRoot, false)
+    assert.equal(trace.httpMethod, undefined)
+    assert.equal(trace.httpPath, undefined)
+    assert.equal(trace.httpStatus, undefined)
+    assert.equal(trace.rootName, 'Scope · example.Worker')
+    assert.deepEqual([...trace.components], [])
+    assert.doesNotMatch(traceSummary(trace, app, item.spanId), /canary|example|ingress|POST|webhook|handler/)
+  }
+  for (const scope of [undefined, '', 'spin']) {
+    assert.equal(isGuestSpan({ ...guest, scope }), false)
+    assert.equal(isHttpServerSpan({ ...guest, scope }), true)
+    assert.equal(isHandlerSpan({ ...handler, scope }), true)
+  }
+})
+
+test('guest spans inherit a recorded handler through wrappers and cannot impersonate a handler or request', () => {
+  const guest = {
+    ...span(4, 6, 8, 'execute_wasm_component queue', {
+      component_id: 'queue', 'http.method': 'PUT', 'url.path': '/canary',
+    }, 3), scope: 'private.scope', status: 'ERROR',
+  }
+  const nested = span(5, 7, 2, 'execute_wasm_component ingress', {}, 4)
+  const wrapper = span(6, 8, 1, 'wrapper', {}, 5)
+  const leaf = { ...span(7, 8, 1, 'canary operation', {}, 6), scope: 'other' }
+  const sibling = { ...span(8, 2, 1, 'canary sibling', { component_id: 'queue' }, 1), scope: 'private.scope' }
+  const orphan = { ...span(9, 9, 1, 'canary orphan', {}, 99), scope: 'private.scope' }
+  const spans = [leaf, nested, guest, sibling, orphan, wrapper, handler, root]
+  const [trace] = groupTraces(spans, routes)
+  const tree = buildTree(trace.spans)
+  const flat = flattenTree(tree)
+  const components = waterfallComponents(flat, trace.component)
+  assert.equal(components.get(guest.spanId), 'worker')
+  assert.equal(components.get(leaf.spanId), 'ingress')
+  assert.equal(components.has(sibling.spanId), false)
+  assert.equal(components.has(orphan.spanId), false)
+  assert.equal(isHandlerSpan(guest), false)
+  assert.equal(traceCallCounts(spans, app).get(id), 2)
+  assert.deepEqual([...trace.components], ['ingress', 'worker'])
+  assert.deepEqual(waterfallRows(tree, true).map(({ node, guides }) => [node.span, guides]), [
+    [handler, []], [nested, [false]],
+  ])
+  assert.equal(flat.find(n => n.span === guest).request, undefined)
+  assert.deepEqual(handlerRequest(nested, guest), { method: undefined, path: undefined })
+  const summary = traceSummary(trace, app, guest.spanId)
+  assert.match(summary, /Handlers 2/)
+  assert.match(summary, /OTel ERROR · selected/)
+  assert.doesNotMatch(summary, /canary|queue|private|PUT|other/)
 })

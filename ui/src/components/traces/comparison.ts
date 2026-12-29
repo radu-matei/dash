@@ -6,7 +6,7 @@ import { flattenTree, fmtDuration, handlerRequest } from './traceUtils'
 export function matchSpanTrees(treeA: SpanNode[], treeB: SpanNode[]) {
   const operation = ({ span, depth, request }: SpanNode) => {
     const { method, path } = request ?? handlerRequest(span)
-    return JSON.stringify([depth, span.name, span.attrs?.component_id, method, path])
+    return JSON.stringify([depth, span.scope ?? 'spin', span.name, span.attrs?.component_id, method, path])
   }
   const flatB = flattenTree(treeB)
   const pending = new Map<string, SpanNode[]>()

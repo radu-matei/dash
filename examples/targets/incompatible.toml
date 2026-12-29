@@ -16,9 +16,9 @@ source = "target/wasm32-wasip2/release/quotes.wasm"
 allowed_outbound_hosts = ["http://pricing.spin.internal"]
 key_value_stores = ["default"]
 
-# Compile the same handlers as the reuse example into this app's own directory.
+# Compile the Orders app’s Preview 3 handlers into this app’s own directory.
 [component.quotes.build]
-command = "cargo build --manifest-path ../reuse/Cargo.toml --locked --target-dir target --target wasm32-wasip2 --release"
+command = "cargo build --manifest-path ../orders/quotes/Cargo.toml --locked --target-dir target --target wasm32-wasip2 --release"
 
 [[trigger.http]]
 route = { private = true }

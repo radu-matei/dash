@@ -14,7 +14,7 @@
 }
 .metrics-jump { margin-left:auto; padding:4px 0 4px 6px }
 .metrics-jump:hover, .metric-reset:hover { text-decoration:underline; text-underline-offset:3px }
-.workspace-card.metrics-stats { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:1px; background:var(--line) }
+.workspace-card.metrics-stats { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)) minmax(215px,1.15fr); gap:1px; background:var(--line) }
 .metrics-stat {
   display:flex; flex-direction:column; gap:5px; background:white;
   color:var(--muted); font-size:12px; font-variant-numeric:tabular-nums; padding:16px 21px;
@@ -98,6 +98,10 @@ button.metric-row:hover, .metric-handler:hover { color:var(--ink); background:#e
 @container chart (max-width: 465px) {
   .chart-header { padding:14px 12px 0 15px }
   .chart-header h3 { font-size:15px }
+  .chart-header:has(> .dropdown-trigger) { display:grid; grid-template-columns:1fr auto auto; align-items:center }
+  .chart-header:has(> .dropdown-trigger) > div:first-child { display:contents }
+  .chart-header:has(> .dropdown-trigger) .chart-subtitle { grid-area:2/1/3/-1 }
+  .chart-header > .dropdown-trigger { height:30px; padding-inline:8px; font-size:12px }
   .chart-subtitle code { font-size:11px }
   .metric-legend { padding-inline:9px }
   .metric-rows[data-many=true] { display:block }
@@ -108,6 +112,12 @@ button.metric-row:hover, .metric-handler:hover { color:var(--ink); background:#e
 }
 @container workspace (width < 880px) {
   .metrics-grid { grid-template-columns:minmax(0,1fr) }
+}
+.metrics-stats .app-size:only-child { grid-column:1/-1 }
+@container workspace (width < 1000px) {
+  .workspace-card.metrics-stats { grid-template-columns:repeat(4,minmax(0,1fr)) }
+  .metrics-stat.app-size { grid-column:1/-1; flex-direction:row; align-items:center; gap:9px; flex-wrap:wrap; padding-block:11px }
+  .metrics-stat.app-size strong { font-size:16px }
 }
 @container workspace (width < 745px) {
   .workspace-card.metrics-stats { grid-template-columns:repeat(2,minmax(0,1fr)) }
@@ -130,3 +140,97 @@ button.metric-row:hover, .metric-handler:hover { color:var(--ink); background:#e
 .chart-dialog .plot-area { height:clamp(210px,52dvh,540px) }
 .chart-dialog .metric-handlers, .chart-dialog .metric-rows { max-height:50dvh }
 body:has(.chart-dialog[open]) .metrics-scroll { overflow:hidden }
+
+/* Trace-derived activity shares chart expansion, component colors and links. */
+.chart-header:has(.operation-tabs) { flex-wrap:wrap; padding-bottom:14px }
+.operation-tabs { max-width:72%; margin-right:12px }
+.operation-tabs .tab-group { flex-wrap:wrap }
+.operation-tabs .tab span { font-variant-numeric:tabular-nums; color:var(--muted) }
+.operation-tabs .tab-active span { color:var(--teal) }
+.service-totals {
+  display:flex; flex-wrap:wrap; border-top:1px solid var(--line); font-variant-numeric:tabular-nums;
+}
+.service-totals button {
+  display:flex; align-items:center; gap:12px; flex:1 1 255px; padding:10px 20px;
+  text-align:left; box-shadow:inset -1px -1px #e8edf5; outline-offset:-3px;
+}
+.service-totals svg { flex:none }
+.service-totals svg:last-child { margin-left:auto }
+.service-totals button:hover { background:#f3fbfa }
+.service-totals button[aria-pressed=true] { background:#e9faf6; box-shadow:inset 0 -2px #0b9983 }
+.service-totals button:is(:hover,[aria-pressed=true]) :is(.service-count, svg:last-child) { color:var(--teal) }
+.service-count {
+  display:flex; gap:2px 8px; align-items:baseline; flex-wrap:wrap; color:var(--ink); font-size:13px; font-weight:550;
+}
+.service-count strong { font-size:17px; font-weight:630 }
+.service-count span { color:#b83434; background:#fef0f0; border-radius:5px; font-size:11.5px; padding:1px 5px }
+@container chart (max-width: 779px) {
+  .service-totals button { padding:7px 14px; gap:9px }
+}
+.operation-table { max-height:308px; overflow:auto; border-top:1px solid var(--line) }
+.chart-dialog .operation-table { max-height:62dvh }
+.operation-table table { width:100%; table-layout:fixed; text-align:right; font-size:13px; font-variant-numeric:tabular-nums }
+.operation-table thead { position:sticky; top:0; z-index:1; background:var(--surface) }
+.operation-table th, .operation-table td { padding:9px 10px; font-weight:normal }
+.operation-table tr > :first-child { padding-left:21px; width:24%; text-align:left }
+.operation-table tr > :nth-child(2) { width:15%; text-align:left }
+.operation-table tr > :is(:nth-child(3),:nth-child(4)) { width:7% }
+.operation-table tr > :nth-child(5) { text-align:left; width:16%; padding-left:22px }
+.operation-table tr > :nth-child(6) { width:9% }
+.operation-table tr > :last-child { padding-right:21px; width:11% }
+.operation-table thead th { font-size:12px; font-weight:550; padding-block:6px }
+.operation-table button, .operation-table td a { display:inline-flex; align-items:center; gap:4px; white-space:nowrap; border-radius:4px }
+.operation-table thead th[aria-sort], .operation-table button:hover, .operation-table td a { color:var(--teal); font-weight:560 }
+.operation-table tbody tr { border-top:1px solid #e8edf5; color:var(--ink) }
+.operation-table tbody tr:hover { background:#f7fbfd }
+.operation-table tbody th { overflow-wrap:anywhere; font-weight:540 }
+.operation-table .metric-name { font-family:"JetBrains Mono Variable",monospace; font-size:12px; color:var(--muted) }
+.operation-table td:last-child a:hover { text-decoration:underline; text-underline-offset:3px }
+.operation-latency { display:flex; align-items:center; justify-content:space-between; gap:9px }
+.operation-latency .metric-track { flex:1 }
+.operation-latency i { background:#168d80 }
+.operation-outcomes { display:flex; align-items:center; flex-wrap:wrap; gap:4px }
+.operation-outcomes a { padding:2px 6px; background:#e8f8f4; font-size:11.5px }
+.operation-outcomes a:hover { box-shadow:inset 0 0 0 1px currentColor }
+.operation-outcomes b { font-weight:540 }
+.operation-outcomes a[data-outcome="4xx"] { background:#fff3dc; color:#985312 }
+.operation-outcomes a:is([data-outcome="5xx"],[data-outcome="Error"]) { background:#fef0f0; color:#b83434 }
+
+@container chart (max-width: 965px) {
+  .operation-table th, .operation-table td { padding-inline:5px }
+  .operation-table tr > :first-child { width:21%; padding-left:14px }
+  .operation-table tr > :nth-child(5) { padding-left:12px }
+  .operation-table tr > :last-child { width:14%; padding-right:14px }
+  .operation-table tr > :nth-child(6) { width:10% }
+}
+@container chart (max-width: 779px) {
+  .operation-table { max-height:345px }
+  .operation-tabs { order:1; flex-basis:100%; max-width:100%; margin:5px 0 0 }
+  .operation-tabs .tab { padding-inline:9px }
+  .operation-table table, .operation-table tbody, .operation-table thead { display:block }
+  .operation-table tr { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)) minmax(72px,1.3fr); gap:5px; padding:10px 14px; align-items:center }
+  .operation-table thead tr { padding-block:6px }
+  .operation-table tr > :nth-child(n) { padding:0; width:auto; font-size:12px }
+  .operation-table thead tr > :is(:first-child,:nth-child(2),:nth-child(5)) { display:none }
+  .operation-table tbody tr > :first-child { grid-column:1/4; font-size:13px }
+  .operation-table tbody tr > :nth-child(2) { grid-column:4/6 }
+  .operation-table .metric-name { justify-content:flex-end }
+  .operation-table tr > :nth-child(5) { grid-column:1/-1; grid-row:3 }
+  .operation-table tr > :nth-child(3) { text-align:left }
+  .operation-latency { justify-content:flex-end }
+  .operation-latency .metric-track { display:none }
+}
+
+@container chart (max-width: 364px) {
+  .operation-table tr { grid-template-columns:50px 1fr 1fr 74px; gap:4px; padding-inline:10px }
+  .operation-table tr > :nth-child(4) { display:none }
+  .operation-table tbody tr > :first-child { grid-column:1/3 }
+  .operation-table tbody tr > :nth-child(2) { grid-column:3/5 }
+  .operation-table tr > :nth-child(n) { font-size:11px }
+  .operation-table tbody tr > :first-child { font-size:12px }
+}
+@container chart (max-width: 288px) {
+  .operation-table tr { grid-template-columns:50px 1fr 1fr }
+  .operation-table tr > :nth-child(6) { display:none }
+  .operation-table tbody tr > :nth-child(2) { grid-column:3/4 }
+}

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Braces, Download, Pencil, Trash2, Upload, X } from 'lucide-react'
 import CopyButton from '../CopyButton'
-import KVCodeEditor from './KVCodeEditor'
+import CodeEditor from '../CodeEditor'
 import { BytePreview, JsonPreview } from './KVPreview'
 import { formatJson, jsonProblem } from './kvDetail'
 import { formatSize, type KVKeyEntry } from './kvUtils'
@@ -204,7 +204,9 @@ export default function KVDetailPanel({ entry, isNew, onClose, onSave, onDelete,
             </>
           ) : (
             <div className="flex-1 min-h-32 flex flex-col">
-              <KVCodeEditor value={draft} language={mode} readOnly={saving} onChange={value => { setText(value); setError('') }} />
+              <CodeEditor label="Value editor"
+                className="flex-1 min-h-0 overflow-hidden rounded-lg border border-[#dce3ee] focus-within:border-[#087465]"
+                value={draft} language={mode} readOnly={saving} onChange={value => { setText(value); setError('') }} />
             </div>
           )}
           {(error || problem) && <p role="alert" className="text-red-700 break-words max-h-24 overflow-auto shrink-0">{error || problem}</p>}

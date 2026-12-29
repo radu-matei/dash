@@ -50,6 +50,12 @@ type Options struct {
 // New builds and returns a configured http.ServeMux ready to Serve.
 func New(opts Options) (*http.ServeMux, error) {
 	mux := http.NewServeMux()
+	if opts.Cfg == nil {
+		opts.Cfg = &config.AppConfig{}
+	}
+	if opts.Cfg.Dir == "" {
+		opts.Cfg.Dir = opts.Dir
+	}
 
 	// cfgMu guards concurrent reads of opts.Cfg (from API handlers) against
 	// writes triggered by mutation handlers (add-variable, add-binding, etc.).
@@ -61,7 +67,9 @@ func New(opts Options) (*http.ServeMux, error) {
 	// --- Read-only API routes ---
 	mux.Handle("/api/logs", opts.Hub)
 	mux.HandleFunc("/api/status", statusHandler(opts.Runner))
+	mux.HandleFunc("GET /api/spin-toml", readSpinTomlHandler(opts.Cfg.ManifestPath(), opts.AllowMutations))
 	mux.HandleFunc("GET /api/wasm", wasmHandler(opts.Cfg, cfgMu))
+	mux.HandleFunc("GET /api/app-size", appSizeHandler(opts.Cfg, cfgMu))
 	mux.HandleFunc("/api/app", appHandler(opts.Cfg, cfgMu, opts.Runner, opts.AllowMutations))
 	mux.HandleFunc("/api/vars", varsHandler(opts.Cfg, cfgMu))
 	mux.HandleFunc("/api/traces", tracesHandler(opts.OTel))
@@ -96,7 +104,7 @@ func New(opts Options) (*http.ServeMux, error) {
 	}
 	mux.HandleFunc("/api/hurl-file", hurlFileHandler(opts.Dir, opts.AllowMutations))
 	mux.HandleFunc("/api/hurl-delete", mutationGuard(hurlDeleteHandler(opts.Dir)))
-	mux.HandleFunc("/api/spin-toml", mutationGuard(spinTomlHandler(&opts, cfgMu)))
+	mux.HandleFunc("POST /api/spin-toml", mutationGuard(saveSpinTomlHandler(&opts, cfgMu)))
 	mux.HandleFunc("/api/add-component", mutationGuard(addComponentHandler(&opts, cfgMu)))
 	mux.HandleFunc("/api/add-variable", mutationGuard(addVariableHandler(&opts, cfgMu)))
 	mux.HandleFunc("/api/add-binding", mutationGuard(addBindingHandler(&opts, cfgMu)))
