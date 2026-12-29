@@ -74,7 +74,7 @@ export default function TraceViewer() {
 
   const routeMap = useMemo(() => buildRouteMap(app), [app])
   const colorMap = useMemo(() => buildColorMap(allSpans, colors), [allSpans, colors])
-  const allGrouped = useMemo(() => groupTraces(allSpans, routeMap), [allSpans, routeMap])
+  const allGrouped = useMemo(() => groupTraces(allSpans, routeMap, app), [allSpans, routeMap, app])
   const calls = useMemo(() => traceCallCounts(allSpans, app), [allSpans, app])
   const includeExplorer = params.get('explorer') === '1' || compFilter === 'dash-kv-explorer'
   const explorerCount = useMemo(() => allGrouped.filter(isExplorerTrace).length, [allGrouped])

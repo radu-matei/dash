@@ -117,6 +117,7 @@ export interface SpinRuntime {
 }
 
 export interface AppInfo {
+  manifest?: string
   runtime?: SpinRuntime
   targets?: TargetEnvironment[]
   name: string

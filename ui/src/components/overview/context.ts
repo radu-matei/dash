@@ -10,6 +10,7 @@ const traceID = (id?: string) => /^[a-f0-9]{32}$/i.test(id ?? '') ? id : undefin
 const spanID = (id?: string) => /^[a-f0-9]{16}$/i.test(id ?? '') ? id : undefined
 const status = (s?: string) => s && /^[1-5]\d{2}$/.test(s) ? Number(s) : undefined
 const HANDLERS = 24
+const entryName = (source?: string) => source?.startsWith('trigger:') ? safeName(source.slice(8)).toUpperCase() : undefined
 
 export function agentSnapshot(app: AppInfo, calls: Invocation[],
   selected?: Invocation, trace = '', spans: Span[] = [], filtered = false,
@@ -30,7 +31,7 @@ export function agentSnapshot(app: AppInfo, calls: Invocation[],
   })
   const ids = new Set(app.components.map(c => c.id))
   const id = traceID(trace || selected?.traceId)
-  const detail = id ? groupTraces(spans.filter(s => s.traceId === id), buildRouteMap(app))[0] : undefined
+  const detail = id ? groupTraces(spans.filter(s => s.traceId === id), buildRouteMap(app), app)[0] : undefined
   const errors = detail ? detail.spans.filter(spanFailed) : []
   const related = id ? calls.filter(c => c.traceId === id) : []
   const focus = options.focus && ids.has(options.focus) ? safeName(options.focus) : undefined
@@ -44,7 +45,7 @@ export function agentSnapshot(app: AppInfo, calls: Invocation[],
   const handlers = related.slice(offset, offset + HANDLERS).map((call, i) => {
     const caller = call.source?.startsWith('component:') ? call.source.slice('component:'.length) : ''
     return {
-      order: i + offset + 1, caller: ids.has(caller) ? safeName(caller) : call.source === 'trigger:http' ? 'HTTP' : undefined,
+      order: i + offset + 1, caller: ids.has(caller) ? safeName(caller) : entryName(call.source),
       component: safeName(call.component), spanId: spanID(call.spanId), durationMs: call.duration,
       status: status(call.status), failed: call.failed,
     }
@@ -62,7 +63,7 @@ export function agentSnapshot(app: AppInfo, calls: Invocation[],
         return { spanId: spanID(s.spanId), component: ids.has(name) ? safeName(name) : undefined, durationMs: s.durationMs }
       }),
       path: path.length ? {
-        entry: path[0].source === 'trigger:http' ? 'HTTP' : undefined,
+        entry: entryName(path[0].source),
         omitted: Math.max(0, path.length - HANDLERS),
         steps: path.slice(-HANDLERS).map(c => ({
           component: safeName(c.component), spanId: spanID(c.spanId), durationMs: c.duration, failed: c.failed,

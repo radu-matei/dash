@@ -50,9 +50,8 @@ type Runner struct {
 	logFn    LogFunc
 
 	// BeforeStart, if set, is called at the beginning of every Start()
-	// (including restarts). Use it to regenerate temporary manifests or
-	// perform other pre-flight work.
-	BeforeStart func() error
+	// (including restarts). Its arguments precede the forwarded Spin flags.
+	BeforeStart func() ([]string, error)
 
 	cmd        *exec.Cmd
 	pgid       int
@@ -73,7 +72,6 @@ func New(spinBin string, args []string, extraEnv []string, logFn LogFunc) *Runne
 		args:     args,
 		extraEnv: extraEnv,
 		logFn:    logFn,
-		done:     make(chan struct{}),
 	}
 	r.status.Store(int32(StatusStarting))
 	return r
@@ -84,15 +82,20 @@ func (r *Runner) Start() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	args := r.args
 	if r.BeforeStart != nil {
-		if err := r.BeforeStart(); err != nil {
+		prefix, err := r.BeforeStart()
+		if err != nil {
+			r.status.Store(int32(StatusError))
+			r.err.Store(err.Error())
 			r.logFn("system", fmt.Sprintf("pre-start hook: %v", err))
+			r.pgid = 0
+			return err
 		}
+		args = append(prefix, args...)
 	}
 
-	r.done = make(chan struct{})
-
-	cmd := exec.Command(r.spinBin, r.args...)
+	cmd := exec.Command(r.spinBin, args...)
 	cmd.Env = append(os.Environ(), r.extraEnv...)
 	setSysProcAttr(cmd)
 
@@ -105,7 +108,8 @@ func (r *Runner) Start() error {
 		return fmt.Errorf("stderr pipe: %w", err)
 	}
 
-	fmt.Fprintf(os.Stderr, "▶  Running: %s %s\n", r.spinBin, strings.Join(r.args, " "))
+	// Forwarded flags may include variable values and credentials.
+	fmt.Fprintf(os.Stderr, "▶  Running: %s up\n", r.spinBin)
 
 	if err := cmd.Start(); err != nil {
 		r.status.Store(int32(StatusError))
@@ -113,6 +117,7 @@ func (r *Runner) Start() error {
 		return fmt.Errorf("starting spin: %w", err)
 	}
 
+	r.done = make(chan struct{})
 	r.cmd = cmd
 	r.pgid = cmd.Process.Pid
 	r.status.Store(int32(StatusStarting))
@@ -155,16 +160,18 @@ func (r *Runner) Restart() error {
 		terminateProcessGroup(pgid, cmd)
 	}
 
-	// Wait for the old process to exit cleanly, then force-kill if needed.
-	select {
-	case <-done:
-	case <-time.After(8 * time.Second):
-		if pgid > 0 {
-			killProcessGroup(pgid, cmd)
-		}
+	// A failed preparation/start has no process to wait for.
+	if done != nil {
 		select {
 		case <-done:
-		case <-time.After(2 * time.Second):
+		case <-time.After(8 * time.Second):
+			if pgid > 0 {
+				killProcessGroup(pgid, cmd)
+			}
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+			}
 		}
 	}
 

@@ -1,5 +1,5 @@
 import type { AppInfo, ComponentInfo, Span } from '../../api/client'
-import { isGuestSpan, isHandlerSpan, isHttpClientSpan, spanComponent, spanFailed, startDeltaMs } from '../traces/traceUtils'
+import { isGuestSpan, isHandlerSpan, isHttpClientSpan, messageTarget, spanComponent, spanFailed, startDeltaMs } from '../traces/traceUtils'
 import { componentNode, connectionKey, internalComponent, outboundHost, type Connection, type MapNode } from './model'
 
 const labels = {
@@ -32,13 +32,17 @@ export interface ServiceOperation {
 export const spanKey = (s: Span) => s.traceId + '/' + s.spanId
 
 // Use the nearest enclosing Spin handler, even through intermediate spans.
-export function handlerOwner(span: Span, index: Map<string, Span>) {
+export function handlerOwner(span: Span, index: Map<string, Span>, app: AppInfo) {
   const seen = new Set([span.spanId])
   let parent = span.parentId
   while (parent && !seen.has(parent)) {
     seen.add(parent)
     const p = index.get(span.traceId + '/' + parent)
     if (!p) break
+    if (p.kind === 'consumer' && !isGuestSpan(p)) {
+      const target = messageTarget(p, app)
+      return target && { component: target.component, handlerKey: spanKey(p) }
+    }
     if (isHandlerSpan(p)) {
       return { component: spanComponent(p), handlerKey: spanKey(p) }
     }
@@ -155,7 +159,7 @@ export function serviceOperations(spans: Span[], app: AppInfo): ServiceOperation
   for (const s of index.values()) {
     const kind = serviceKind(s)
     if (!kind) continue
-    const source = handlerOwner(s, index)
+    const source = handlerOwner(s, index, app)
     if (!source || source.component === 'dash-kv-explorer') continue
     const component = components.get(source.component)
     if (!component) continue

@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -32,24 +31,33 @@ var (
 )
 
 var rootCmd = &cobra.Command{
-	Use:   "dashboard [-- spin-flags...]",
+	Use:   "dashboard [flags] [--] [spin-up-options...]",
 	Short: "Local developer dashboard for Spin applications",
 	Long: `spin dashboard wraps 'spin up' and opens a local web UI for inspecting,
 manipulating, and observing your Spin application.
 
-Run inside a directory containing a spin.toml file. Pass additional flags
-to 'spin up' after the '--' separator.`,
+Use -f to select a local directory or manifest. Pass spin up options
+directly, or put them after -- to keep them separate from dashboard flags.`,
+	Example: `  spin dashboard -f ./my-app --build --listen 127.0.0.1:4000
+  spin dashboard --port 4001 -- --from ./my-app/dev.toml`,
 	RunE: run,
 }
 
 // Execute is the package-level entry point called from main.
 func Execute() {
+	args, err := dashboardArgs(rootCmd, os.Args[1:])
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "Error:", err)
+		os.Exit(1)
+	}
+	rootCmd.SetArgs(args)
 	if err := rootCmd.Execute(); err != nil {
 		os.Exit(1)
 	}
 }
 
 func init() {
+	rootCmd.Flags().StringP("from", "f", "", "local Spin manifest or directory containing spin.toml")
 	rootCmd.Flags().StringVar(&bindAddr, "bind", "127.0.0.1", "address for the dashboard and OTLP listeners. Binding outside loopback exposes application data without authentication")
 	// The listeners used to bind to every interface unless this was passed.
 	// It is now the default; the flag is kept so that commands which pass it
@@ -69,15 +77,17 @@ func run(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("getting working directory: %w", err)
 	}
 
-	// Verify spin.toml exists.
-	if _, err := os.Stat(filepath.Join(cwd, "spin.toml")); os.IsNotExist(err) {
-		return fmt.Errorf("no spin.toml found in %s — run 'spin dashboard' from your Spin app directory", cwd)
-	}
-
-	// Parse spin.toml + .env.
-	cfg, err := config.Load(cwd)
+	from, _ := cmd.Flags().GetString("from")
+	manifest, err := resolveManifest(cwd, from)
 	if err != nil {
-		return fmt.Errorf("loading spin.toml: %w", err)
+		return err
+	}
+	cfg, err := config.LoadManifest(manifest, cwd)
+	if err != nil {
+		return fmt.Errorf("loading %s: %w", manifest, err)
+	}
+	if from != "" || cfg.Dir != cwd {
+		fmt.Printf("▶  Manifest:   %s\n", manifest)
 	}
 
 	// Apply SPIN_VARIABLE_* environment variable overrides.
@@ -102,7 +112,7 @@ func run(cmd *cobra.Command, args []string) error {
 	metricsReceiver := otel.NewMetricsReceiver(500, otelForwardTo)
 	logsReceiver := otel.NewLogsReceiver(hub.PublishOTel, otelForwardTo)
 
-	sqliteFiles, err := config.SQLiteFiles(cwd, args)
+	sqliteFiles, err := config.SQLiteFiles(cfg.Dir, cwd, args)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "warning: cannot locate SQLite databases: %v\n", err)
 	}
@@ -161,13 +171,11 @@ func run(cmd *cobra.Command, args []string) error {
 		extraEnv = append(extraEnv, "OTEL_BSP_SCHEDULE_DELAY=1000")
 	}
 
-	// Always use a temporary manifest so the KV explorer component can be
-	// injected (or removed) on any restart without changing the runner args.
-	// The BeforeStart hook regenerates the manifest before each start,
-	// picking up newly added (or removed) KV bindings.
-	manifestPath := kvexplorer.ManifestPath(cwd)
-	spinArgs := append([]string{"up", "--from", manifestPath}, args...)
-
+	// Keep Spin in the caller's working directory. Arguments such as
+	// --runtime-config-file and --state-dir are relative to that directory.
+	// Only the app's own paths are relative to the selected manifest.
+	explorer := kvexplorer.Manifest{Source: manifest}
+	defer explorer.Cleanup()
 	// Silence component stdout/stderr on Spin's process pipes so the dashboard
 	// log view isn't polluted with untagged "stdout"/"stderr" lines. Component
 	// output still reaches the dashboard via OTel logs (which carry component_id),
@@ -179,34 +187,19 @@ func run(cmd *cobra.Command, args []string) error {
 	// conflicts_with --follow in Spin, and we don't want to override an explicit
 	// debugging choice.
 	if !argsContainAny(args, "--follow", "--quiet", "-q") {
-		spinArgs = append(spinArgs, "--quiet")
+		args = append([]string{"--quiet"}, args...)
 	}
 
-	kvStores := kvexplorer.CollectKVStores(cfg)
-	if len(kvStores) > 0 {
-		if _, err := kvexplorer.InjectManifest(cwd, kvStores); err != nil {
-			fmt.Fprintf(os.Stderr, "warning: KV explorer injection failed: %v\n", err)
-		} else {
-			fmt.Printf("▶  KV Explorer: enabled (stores: %s)\n", strings.Join(kvStores, ", "))
-		}
-	} else {
-		// No KV stores yet — write a plain copy so --from has a valid target.
-		kvexplorer.CopyManifest(cwd)
-	}
-
-	// Build the child process runner.
-	runner := process.New(spinBin, spinArgs, extraEnv, hub.Publish)
-
-	// On every (re)start, regenerate the temp manifest so it picks up any
-	// config changes (e.g. newly added KV bindings).
-	runner.BeforeStart = func() error {
+	// Recreate the injected manifest on each launch so binding edits take
+	// effect. Apps without KV access run directly from the selected file.
+	runner := process.New(spinBin, args, extraEnv, hub.Publish)
+	runner.BeforeStart = func() ([]string, error) {
 		stores := kvexplorer.CollectKVStores(cfg)
-		if len(stores) > 0 {
-			_, err := kvexplorer.InjectManifest(cwd, stores)
-			return err
+		path, err := explorer.Prepare(stores)
+		if err != nil {
+			return nil, err
 		}
-		// No stores — just copy spin.toml as-is.
-		return kvexplorer.CopyManifest(cwd)
+		return []string{"up", "--from", path}, nil
 	}
 
 	// Set up the HTTP mux.
@@ -222,7 +215,7 @@ func run(cmd *cobra.Command, args []string) error {
 		OTelMetrics:    metricsReceiver,
 		Cfg:            cfg,
 		SQLiteFiles:    sqliteFiles,
-		Dir:            cwd,
+		Dir:            cfg.Dir,
 		SpinBin:        spinBin,
 		EnvOverrides:   envOverrides,
 		CliOverrides:   cliOverrides,
@@ -283,9 +276,6 @@ func run(cmd *cobra.Command, args []string) error {
 
 	fmt.Println("\n▶  Shutting down…")
 	runner.Stop()
-
-	// Clean up the temporary KV explorer manifest.
-	kvexplorer.Cleanup(cwd)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

@@ -68,13 +68,16 @@ type ComponentInfo struct {
 type AppConfig struct {
 	Runtime RuntimeInfo
 	Targets []TargetEnvironment
-	// Dir is the directory containing spin.toml. Set by Load().
-	Dir         string
-	Name        string
-	Description string
-	Variables   []VarEntry
-	Components  []ComponentInfo
-	Triggers    []TriggerInfo
+	// App sources are relative to Dir, the manifest's parent. Spin's default
+	// .env provider reads from the directory where spin up was invoked.
+	Dir          string
+	manifestPath string
+	launchDir    string
+	Name         string
+	Description  string
+	Variables    []VarEntry
+	Components   []ComponentInfo
+	Triggers     []TriggerInfo
 	// ListenAddr is the URL where the Spin app is reachable (derived from --listen).
 	// Empty when no --listen flag was provided.
 	ListenAddr string
@@ -106,12 +109,20 @@ func ApplyOverrides(cfg *AppConfig, overrides map[string]string, source string) 
 	}
 }
 
-// Reload re-parses spin.toml from cfg.Dir and replaces all mutable fields
+// ManifestPath is the original local manifest, never the KV explorer copy.
+func (cfg *AppConfig) ManifestPath() string {
+	if cfg.manifestPath != "" {
+		return cfg.manifestPath
+	}
+	return filepath.Join(cfg.Dir, "spin.toml")
+}
+
+// Reload re-parses the selected manifest and replaces all mutable fields
 // in-place. It then re-applies the provided env and CLI variable overrides so
 // the in-memory state stays consistent with what is on disk.
 // ListenAddr is preserved (it is set by the process watcher, not the file).
 func (cfg *AppConfig) Reload(envOverrides, cliOverrides map[string]string) error {
-	fresh, err := Load(cfg.Dir)
+	fresh, err := LoadManifest(cfg.ManifestPath(), cfg.launchDir)
 	if err != nil {
 		return err
 	}
@@ -132,7 +143,15 @@ func (cfg *AppConfig) Reload(envOverrides, cliOverrides map[string]string) error
 
 // Load parses spin.toml and .env from dir and returns the full AppConfig.
 func Load(dir string) (*AppConfig, error) {
-	tomlPath := fmt.Sprintf("%s/spin.toml", dir)
+	return LoadManifest(filepath.Join(dir, "spin.toml"), dir)
+}
+
+// LoadManifest keeps the app root separate from the caller's working directory.
+func LoadManifest(tomlPath, launchDir string) (*AppConfig, error) {
+	dir := filepath.Dir(tomlPath)
+	if launchDir == "" {
+		launchDir = dir
+	}
 
 	appName, appDesc, rawVars, components, triggers, targets, err := decodeSpinTOML(tomlPath)
 	if err != nil {
@@ -142,7 +161,7 @@ func Load(dir string) (*AppConfig, error) {
 	vars := buildVarEntries(rawVars)
 
 	// Overlay .env values.
-	envPath := fmt.Sprintf("%s/.env", dir)
+	envPath := filepath.Join(launchDir, ".env")
 	envEntries, err := parseEnvFile(envPath)
 	if err != nil && !os.IsNotExist(err) {
 		return nil, fmt.Errorf("reading .env: %w", err)
@@ -199,13 +218,15 @@ func Load(dir string) (*AppConfig, error) {
 
 	resolveTargetDefinitions(dir, targets, components)
 	return &AppConfig{
-		Dir:         dir,
-		Targets:     targets,
-		Name:        appName,
-		Description: appDesc,
-		Variables:   vars,
-		Components:  components,
-		Triggers:    triggers,
+		Dir:          dir,
+		manifestPath: tomlPath,
+		launchDir:    launchDir,
+		Targets:      targets,
+		Name:         appName,
+		Description:  appDesc,
+		Variables:    vars,
+		Components:   components,
+		Triggers:     triggers,
 	}, nil
 }
 
@@ -258,6 +279,7 @@ func decodeSpinTOML(path string) (
 	//   trigger → map{ "http" → []interface{}{map{...}, ...} }
 	if trigRaw, ok := raw["trigger"]; ok {
 		if trigMap := toMap(trigRaw); trigMap != nil {
+			defaults := toMap(toMap(raw["application"])["trigger"])
 			for trigType, entries := range trigMap {
 				for _, entry := range toSlice(entries) {
 					if em := toMap(entry); em != nil {
@@ -273,11 +295,20 @@ func decodeSpinTOML(path string) (
 								}
 							}
 						}
+						address := strVal(em["address"])
+						if trigType == "redis" && em["address"] == nil {
+							address = strVal(toMap(defaults[trigType])["address"])
+						}
+						// Retain expressions such as {{ redis_url }} without resolving
+						// them. Strip credentials and query strings from broker URLs.
+						if strings.ContainsAny(address, "@?#") {
+							address = displayURL(address)
+						}
 						triggers = append(triggers, TriggerInfo{
 							Type:      trigType,
 							Route:     route,
 							Channel:   strVal(em["channel"]),
-							Address:   strVal(em["address"]),
+							Address:   address,
 							Component: strVal(em["component"]),
 							Private:   private,
 						})
@@ -286,6 +317,9 @@ func decodeSpinTOML(path string) (
 			}
 		}
 	}
+
+	// Keep trigger nodes stable across reloads while retaining route order.
+	sort.SliceStable(triggers, func(i, j int) bool { return triggers[i].Type < triggers[j].Type })
 
 	// ── Components section ───────────────────────────────────────────────────
 	//

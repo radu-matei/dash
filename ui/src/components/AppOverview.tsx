@@ -44,7 +44,7 @@ import ComponentCalls from './overview/ComponentCalls'
 import { ComponentTargets, Dependencies, DependencyConsumers } from './overview/Composition'
 import WasmShape from './wasm/WasmShape'
 import RuntimeBoard, { useRuntime } from './overview/Runtime'
-import { componentRole, outboundHost, selectionFromParams, selectionParams, usesVariable, variableRefs, variableValue, type ComponentPanel, type Selection } from './overview/model'
+import { componentRole, outboundHost, selectionFromParams, selectionParams, triggerVariables, usesVariable, variableRefs, variableValue, type ComponentPanel, type Selection } from './overview/model'
 import AgentContext from './overview/AgentContext'
 import { agentSnapshot, type AgentSnapshot } from './overview/context'
 
@@ -504,7 +504,7 @@ const SOURCE_BADGE: Record<string, string> = {
   '--variable':   'badge-green',
 }
 const SOURCE_LABEL: Record<string, string> = {
-  'spin.toml':    'spin.toml default',
+  'spin.toml':    'Manifest default',
   '.env':         '.env file',
   'SPIN_VARIABLE':'Environment variable',
   '--variable':   'CLI flag',
@@ -539,6 +539,8 @@ function VariablePane({
   }, [revealed, varName, !!vars])
 
   const usedBy = components.filter(c => usesVariable(c, varName))
+  const triggerTypes = [...new Set(components.flatMap(c => c.triggers ?? [])
+    .filter(t => triggerVariables(t).includes(varName)).map(t => t.type))]
 
   return (
     <div className="inspector-body">
@@ -582,8 +584,10 @@ function VariablePane({
         )}
 
         {/* Used by */}
-        {usedBy.length > 0 && (
-          <PaneSection title="Used by" Icon={Package} count={usedBy.length}>
+        {(usedBy.length > 0 || triggerTypes.length > 0) && (
+          <PaneSection title="Used by" Icon={Package} count={usedBy.length + triggerTypes.length}>
+            {triggerTypes.map(type => <InfoRow key={'trigger:' + type} Icon={getTriggerMeta(type).icon}
+              main={getTriggerMeta(type).label + ' trigger'} onClick={() => onSelect({ kind: 'trigger-group', triggerType: type })} />)}
             {usedBy.map(c => {
               const binding = Object.values(c.variables ?? {}).find(v => variableRefs(v).includes(varName))
                 ?? c.allowedOutboundHosts?.find(h => variableRefs(h).includes(varName))
@@ -610,7 +614,7 @@ function VariablePane({
           </PaneSection>
         )}
 
-        {usedBy.length === 0 && (
+        {usedBy.length === 0 && triggerTypes.length === 0 && (
           <div className="flex items-center gap-2 text-xs text-slate-500 italic">
             <AlertCircle className="w-3.5 h-3.5 shrink-0" />
             Not wired to any component yet.
@@ -918,6 +922,8 @@ function TriggerPane({
                 )}
               </div>
 
+              {triggerVariables(t).map(varName => <InfoRow key={varName} Icon={Braces} main={varName}
+                sub="Application variable" onClick={() => onSelect({ kind: 'variable', varName })} />)}
               {/* Component — clickable to open detail pane */}
               <button
                 className="w-full flex items-center gap-2 px-3 py-2 text-left hover:bg-slate-50 transition-colors"
@@ -1000,6 +1006,7 @@ export default function AppOverview() {
   const components  = app?.components    ?? []
   const triggers    = app?.triggers      ?? []
   const canMutate   = app?.allowMutations ?? false
+  const manifestName = app?.manifest || 'spin.toml'
 
   // Resolve selected component object for the detail pane.
   const selectedComponent = selected?.kind === 'component'
@@ -1035,8 +1042,8 @@ export default function AppOverview() {
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <button className="btn-secondary" onClick={() => setShowEditToml(true)}
-              aria-haspopup="dialog" title={canMutate ? 'Edit spin.toml' : 'View spin.toml (read-only)'}>
-              {canMutate ? <FileText size={15} /> : <Lock size={14} />}spin.toml
+              aria-haspopup="dialog" title={canMutate ? 'Edit ' + manifestName : 'View ' + manifestName + ' (read-only)'}>
+              {canMutate ? <FileText size={15} /> : <Lock size={14} />}<span className="truncate max-w-48">{manifestName}</span>
             </button>
             {canMutate && <ActionMenu className="btn-accent text-xs" title="Add a component, variable, or service binding"
               actions={[

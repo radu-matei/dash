@@ -24,7 +24,7 @@ export function useRuntime(app: AppInfo | null, trace: string, spanId: string) {
   const calls = useMemo(() => app ? invocations(spans, app) : [], [app, spans])
   const operations = useMemo(() => app ? serviceOperations(spans, app) : [], [app, spans])
   const target = useMemo(() => trace && spanId ? linkedCall(spans, calls, spanId) : undefined, [trace, spanId, calls, spans])
-  const detail = useMemo(() => trace ? groupTraces(spans, buildRouteMap(app))[0] : undefined, [trace, app, spans])
+  const detail = useMemo(() => trace ? groupTraces(spans, buildRouteMap(app), app)[0] : undefined, [trace, app, spans])
   const failedTraces = useMemo(() => {
     const failed = new Set<string>()
     const explorer = new Set<string>()

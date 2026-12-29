@@ -18,6 +18,7 @@ Keep Dash independent of Spin. Work in the dashboard checkout. Read runtime sour
 | Metrics | How much work did each component handle? | Count incoming requests and each internal hop once, including service chains. Keep trace, request, handler and service counts separate. Derive service totals from the traffic map’s attributed spans. Count opens separately and each batch once. Count each resolved Wasm or mounted file path once in the uncompressed app total. Show shared bytes in each component that uses them. Flag unmeasured sources. Expose sandbox paths and binary basenames without host or cache paths. |
 | Waterfall | In what order, and for how long? | All retained spans with parentage, timing and failures. Preserve hierarchy when filtering to handlers. |
 
+* Keep trigger types distinct. Attribute a recorded message delivery to a component only when its destination is unambiguous. Count deliveries separately from HTTP requests and avoid counting a consumer and its handler twice.
 * Follow parent IDs within a single trace to the nearest recorded handler. Keep repeated calls distinct. A mount, permission or Wasm import alone never proves use. Leave missing parents unresolved.
 * Recognize new host interfaces by their recorded boundaries. Use built-in mappings for friendlier groups. Keep an unknown operation inspectable without inventing a service or copying arguments. Count an import wrapper and its instrumented implementation once.
 * Spin uses the `spin` instrumentation scope. A different scope under a handler suggests guest instrumentation, including WASI OTel. A host call can be nested under a guest span. Keep standalone spans in the waterfall. Never attach them by timestamp or service name.
@@ -36,7 +37,7 @@ Keep Dash independent of Spin. Work in the dashboard checkout. Read runtime sour
 
 The Go binary acts as a wrapper around the local developer environment. When the user executes `spin dashboard`, the program must:
 
-1. Parse the `spin.toml` in the current working directory to understand the app structure.
+1. Resolve the local manifest selected by `-f` or `--from` on either side of `--`, or find the nearest `spin.toml`. Keep Spin in the launch directory. Use the original manifest for reads, edits and builds, and resolve app assets relative to its directory.
 1. Start a local HTTP server (e.g., port `3001`) serving the embedded dashboard UI and a JSON API for the frontend.
 1. Inject OpenTelemetry environment variables (e.g., `OTEL_EXPORTER_OTLP_ENDPOINT`) pointing to an OTel receiver running inside the Go backend.
 1. Spawn `spin up` as a child process (passing through any additional CLI flags).

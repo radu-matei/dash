@@ -187,7 +187,7 @@ function CommandPaletteInner({ isOpen, onClose, onOpen }: {
       Icon: ExternalLink, onSelect: () => window.open(appUrl, '_blank', 'noopener'),
     })
     if (app) out.push({
-      id: 'manifest', category: 'action', label: app.allowMutations ? 'Edit spin.toml' : 'View spin.toml',
+      id: 'manifest', category: 'action', label: (app.allowMutations ? 'Edit ' : 'View ') + (app.manifest || 'spin.toml'),
       description: 'Application manifest', Icon: FileText, onSelect: () => setManifest(true),
     })
     if (app?.allowMutations) out.push(

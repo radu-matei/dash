@@ -3,8 +3,8 @@ import type { AppInfo, OverviewVariable } from '../../api/client'
 import OverviewList from './OverviewList'
 import { variableValue, type Selection } from './model'
 
-const sources: Record<OverviewVariable['source'], string> = {
-  'spin.toml': 'spin.toml', '.env': '.env', SPIN_VARIABLE: 'Environment', '--variable': 'CLI',
+const sources: Record<Exclude<OverviewVariable['source'], 'spin.toml'>, string> = {
+  '.env': '.env', SPIN_VARIABLE: 'Environment', '--variable': 'CLI',
 }
 
 export default function Variables({ app, onSelect }: { app: AppInfo; onSelect: (selection: Selection) => void }) {
@@ -19,7 +19,7 @@ export default function Variables({ app, onSelect }: { app: AppInfo; onSelect: (
             onClick={() => onSelect({ kind: 'variable', varName: key })}>
             <span className="min-w-0">
               <strong className="truncate font-mono" title={key}>{key}</strong>
-              {entry && <small>{entry.value == null && !entry.secret ? 'No value set' : sources[entry.source]}</small>}
+              {entry && <small>{entry.value == null && !entry.secret ? 'No value set' : entry.source === 'spin.toml' ? app.manifest || 'spin.toml' : sources[entry.source]}</small>}
             </span>
             {entry?.secret
               ? <span className="inline-flex items-center gap-1 text-slate-500 text-xs"><Lock size={12} />Secret</span>

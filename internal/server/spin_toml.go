@@ -10,10 +10,10 @@ import (
 	"github.com/BurntSushi/toml"
 )
 
-func readSpinTomlHandler(dir string, allowEdits bool) http.HandlerFunc {
+func readSpinTomlHandler(path string, allowEdits bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
-		content, err := os.ReadFile(filepath.Join(dir, "spin.toml"))
+		content, err := os.ReadFile(path)
 		if err != nil {
 			jsonErr(w, http.StatusInternalServerError, "Could not read spin.toml.")
 			return
@@ -27,7 +27,7 @@ func readSpinTomlHandler(dir string, allowEdits bool) http.HandlerFunc {
 				return
 			}
 		}
-		jsonOK(w, map[string]any{"content": string(content), "readOnly": !allowEdits, "redacted": redacted})
+		jsonOK(w, map[string]any{"name": filepath.Base(path), "content": string(content), "readOnly": !allowEdits, "redacted": redacted})
 	}
 }
 

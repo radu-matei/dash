@@ -1,5 +1,5 @@
 import type { AppInfo, Span } from '../../api/client'
-import { callOrigin } from '../overview/activity'
+import { callOrigin, sourceName } from '../overview/activity'
 import { invocations, targetComponent } from '../overview/model'
 import { spanKey } from '../overview/trafficServices'
 import { buildRouteMap, isGuestSpan, isHandlerSpan, isHttpClientSpan, isHttpServerSpan, spanComponent } from '../traces/traceUtils'
@@ -73,8 +73,7 @@ export function httpRequests(traces: TraceGroup[], app: AppInfo | null, componen
       }
       const span = index.get(key)!
       if (!Number.isFinite(Date.parse(span.startTime))) continue
-      const caller = call.parentKey && index.get(call.parentKey)
-      const from = caller ? ' from ' + spanComponent(caller) : ''
+      const from = call.parentKey ? ' from ' + sourceName(call.source) : ''
       requests.set(key, {
         span, component: call.component, internal: true, failed: call.failed,
         label: (key === call.key ? 'Call' : method(span)) + from,

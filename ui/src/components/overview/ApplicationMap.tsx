@@ -226,6 +226,7 @@ export default function ApplicationMap(props: Props) {
   const failures = new Map<string, number>()
   for (const c of traffic ? calls : []) {
     counts.set(c.component, (counts.get(c.component) ?? 0) + 1)
+    if (c.source?.startsWith('trigger:')) counts.set(c.source, (counts.get(c.source) ?? 0) + 1)
     if (c.failed) failures.set(c.component, (failures.get(c.component) ?? 0) + 1)
   }
   // Hover previews the approach to a component. Adding all its outgoing
@@ -301,7 +302,7 @@ export default function ApplicationMap(props: Props) {
     <>
       <header className="map-toolbar" data-traffic={traffic && !inline}>
         {overview ? <div className="map-views" role="group" aria-label="Application map">
-          <button aria-pressed={!traffic} onClick={() => overview.switchView(false)} title="Inspect components and bindings in spin.toml">
+          <button aria-pressed={!traffic} onClick={() => overview.switchView(false)} title="Inspect components and bindings in the manifest">
             <Workflow size={16} />Structure
           </button>
           <button aria-pressed={traffic} onClick={() => overview.switchView(true)} title={trace ? 'Return to this trace' : 'Follow observed calls'}>
@@ -429,7 +430,7 @@ export default function ApplicationMap(props: Props) {
               const touched = activeServices.nodes.get(n.id)
               const operations = pinned ? touched ?? activity.nodes.get(n.id) : activity.nodes.get(n.id)
               const errors = operations?.filter(op => op.failed).length
-              const count = counts.get(n.name) ?? 0
+              const count = counts.get(n.selection.kind === 'trigger-group' ? n.id : n.name) ?? 0
               const failed = traffic && isComponent && failures.get(n.name)
               const prominent = isComponent && n.detail !== 'Private' && n.detail !== 'Wasm dependency'
               const hostKeys = n.hostRefs?.join(', ')
@@ -438,7 +439,7 @@ export default function ApplicationMap(props: Props) {
               const dependencies = !traffic && component && component.dependencies?.length
               const routes = component && component.triggers?.filter(t => !t.private).map(t => t.route || t.channel || t.address).filter(Boolean)
               const detail = operations ? `${operations.length} operation${operations.length === 1 ? '' : 's'}`
-                : traffic && !filtered && n.id === 'trigger:http' ? `${breakdown.entries} entry call${breakdown.entries === 1 ? '' : 's'}`
+                : traffic && !filtered && n.selection.kind === 'trigger-group' ? `${count} entry call${count === 1 ? '' : 's'}`
                 : variable ? variableValue(variable) : !component ? n.detail
                 : traffic ? `${count} call${count === 1 ? '' : 's'}`
                 : routes && routes.length ? routes.join(' · ')
@@ -510,7 +511,7 @@ export default function ApplicationMap(props: Props) {
             ].filter(Boolean).join(' · ')}
           </span>
           : traffic ? <span><i className="observed" />Observed services</span>
-          : <span><i />{focused ? 'Declared paths to ' + focused : 'Declared in spin.toml'}</span>}
+          : <span><i />{focused ? 'Declared paths to ' + focused : 'Declared in ' + (app.manifest || 'spin.toml')}</span>}
         {!traffic && !edgeLabel && layout.edges.some(e => e.imports) && <span><i className="composed" />Wasm dependency</span>}
         {current ? <div className="map-now" data-live={live} data-error={current.failed}>
           <b title={live ? 'Latest completed handler by start time. Spans can arrive in batches.' : undefined}>

@@ -12,6 +12,7 @@ interface Props {
 }
 
 interface Manifest {
+  name: string
   content: string
   readOnly: boolean
   redacted: boolean
@@ -97,7 +98,7 @@ export default function EditSpinTomlModal({ canEdit, onClose, onSaved }: Props) 
   const lines = content.split('\n').length
   const shortcut = /Mac|iPhone|iPad/.test(navigator.userAgent) ? '⌘S' : 'Ctrl+S'
   const opening = <div role="status" className="flex-1 flex items-center justify-center text-sm text-slate-600 gap-2">
-    <Loader2 size={16} className="animate-spin" />Opening spin.toml…
+    <Loader2 size={16} className="animate-spin" />Opening manifest…
   </div>
   return createPortal(<dialog ref={dialog} aria-labelledby="manifest-title"
     className="m-auto p-0 w-[min(96vw,920px)] overflow-hidden overscroll-none rounded-2xl shadow-2xl text-spin-oxfordblue backdrop:bg-spin-oxfordblue/40"
@@ -115,7 +116,7 @@ export default function EditSpinTomlModal({ canEdit, onClose, onSaved }: Props) 
         <span className="workspace-mark" data-tone="teal"><FileText size={19} /></span>
         <div className="flex-1 min-w-0">
           <div className="flex items-center flex-wrap gap-x-2">
-            <h2 className="text-lg tracking-tight font-semibold" id="manifest-title">{editable ? 'Edit spin.toml' : 'spin.toml'}</h2>
+            <h2 className="text-lg tracking-tight font-semibold truncate" id="manifest-title">{editable && 'Edit '}{manifest?.name || 'Manifest'}</h2>
             {!editable && <span className="badge-brand"><Lock size={12} />Read-only</span>}
           </div>
           {editable && <p className="text-xs text-slate-600">Spin restarts after the manifest passes validation.</p>}
@@ -131,7 +132,7 @@ export default function EditSpinTomlModal({ canEdit, onClose, onSaved }: Props) 
           {dirty && <span className="badge-amber">Unsaved changes</span>}
         </div>
         <Suspense fallback={opening}>
-          <CodeEditor label="spin.toml" language="toml" value={content}
+          <CodeEditor label={manifest.name || 'spin.toml'} language="toml" value={content}
             autoFocus={!confirmDiscard && !saving} readOnly={!editable || saving || confirmDiscard}
             onChange={value => { setContent(value); setError(null); setSaved(null) }} />
         </Suspense>

@@ -23,11 +23,50 @@ export function appHandler(span: Span, components: { has(id: string): boolean })
   if (components.has(component)) return component
 }
 
+// Spin's Redis trigger records one consumer per message. A channel can fan
+// out to multiple components, or be reused on separate brokers. Never use
+// service.name (the whole app) or guess between possible subscribers.
+export function messageTarget(span: Span, app?: AppInfo | null) {
+  if (span.kind !== 'consumer' || isGuestSpan(span)) return
+  const attrs = span.attrs ?? {}
+  const type = attrs['messaging.system']
+  if (!type || type === 'http') return
+  const explicit = attrs.component_id ?? attrs.component
+  const channel = attrs['messaging.destination.name'] ?? attrs['messaging.destination'] ??
+    (type === 'redis' && span.name.endsWith(' receive') ? span.name.slice(0, -8) : undefined)
+  if (!explicit && !channel) return
+  const matches = app?.triggers?.filter(t => t.type === type &&
+    (!explicit || explicit === t.component) && (!channel || channel === t.channel || t.channel?.includes('{{')))
+  if (matches?.length !== 1 || (channel && channel !== matches[0].channel)) return
+  if (!app?.components.some(c => c.id === matches[0].component)) return
+  return matches[0]
+}
+
+// If a trigger exports a separate execution span, use its timing and count
+// the call once. Otherwise use the receive span as the recorded delivery.
+export function messageCalls(spans: Span[], app: AppInfo | null) {
+  const calls = new Map<string, string>()
+  if (!app?.triggers?.some(t => t.type !== 'http')) return calls
+  for (const s of spans) {
+    const target = messageTarget(s, app)
+    if (target) calls.set(s.traceId + '/' + s.spanId, target.component)
+  }
+  if (calls.size) for (const s of spans) {
+    if (!s.parentId || !isHandlerSpan(s)) continue
+    const parent = s.traceId + '/' + s.parentId
+    if (calls.get(parent) === spanComponent(s)) calls.delete(parent)
+  }
+  return calls
+}
+
 export function traceCallCounts(spans: Span[], app: AppInfo | null) {
   const ids = new Set(app?.components.map(c => c.id))
   const totals = new Map<string, number>()
+  const messages = messageCalls(spans, app)
   for (const span of spans) {
-    if (appHandler(span, ids)) totals.set(span.traceId, (totals.get(span.traceId) ?? 0) + 1)
+    if (appHandler(span, ids) || messages.has(span.traceId + '/' + span.spanId)) {
+      totals.set(span.traceId, (totals.get(span.traceId) ?? 0) + 1)
+    }
   }
   return totals
 }
@@ -74,7 +113,7 @@ export function buildRouteMap(app: AppInfo | null): Map<string, string> {
   const m = new Map<string, string>()
   if (!app) return m
   for (const t of app.triggers ?? []) {
-    if (!t.private && t.route && t.component) m.set(t.route, t.component)
+    if ((!t.type || t.type === 'http') && !t.private && t.route && t.component) m.set(t.route, t.component)
   }
   return m
 }
@@ -101,7 +140,7 @@ function elapsedMs(spans: Span[], origin: string) {
     Math.max(latest, startDeltaMs(s.startTime, origin) + s.durationMs), 0)
 }
 
-export function groupTraces(spans: Span[], routeMap: Map<string, string>): TraceGroup[] {
+export function groupTraces(spans: Span[], routeMap: Map<string, string>, app?: AppInfo | null): TraceGroup[] {
   const map = new Map<string, Span[]>()
   for (const s of spans) {
     const arr = map.get(s.traceId) ?? []; arr.push(s); map.set(s.traceId, arr)
@@ -128,13 +167,13 @@ export function groupTraces(spans: Span[], routeMap: Map<string, string>): Trace
     const httpRoute = rootAttrs['http.route']
     const execSpan = sorted.find(isHandlerSpan)
     const component =
-      (!clientRoot && routeMap.get(httpRoute)) || rootAttrs.component_id ||
+      (!clientRoot && routeMap.get(httpRoute)) || messageTarget(root, app)?.component || rootAttrs.component_id ||
       (execSpan && spanComponent(execSpan)) ||
       sorted.find(s => !isGuestSpan(s) && s.component && s.component !== 'spin')?.component || ''
     const components = new Set<string>()
     if (component) components.add(component)
     for (const s of sorted) {
-      const id = spanComponent(s)
+      const id = messageTarget(s, app)?.component || spanComponent(s)
       if (id && (id !== 'spin' || isHandlerSpan(s) || s.attrs?.component_id)) components.add(id)
     }
     const httpMethod = rootAttrs['http.method'] ?? rootAttrs['http.request.method']

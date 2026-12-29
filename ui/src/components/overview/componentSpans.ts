@@ -114,7 +114,7 @@ export function componentSpans(spans: Span[], app: AppInfo) {
       }
     }
     if (!label) continue
-    const source = handlerOwner(s, index)
+    const source = handlerOwner(s, index, app)
     if (!source || source.component === 'dash-kv-explorer' || !components.has(source.component)) continue
     const bucket = guest ? guests : hosts
     bucket.push({

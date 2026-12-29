@@ -6,7 +6,7 @@ Spin Dashboard is a CLI plugin for inspecting, testing, and debugging local Spin
 
 ## Run
 
-Requires [Spin CLI](https://github.com/spinframework/spin) 4.0+. Run from the directory containing your built app’s `spin.toml`.
+Requires [Spin CLI](https://github.com/spinframework/spin) 4.0+. From a built app’s directory, run the following.
 
 ```sh
 spin plugins install dashboard
@@ -15,11 +15,14 @@ spin dashboard
 
 `spin dashboard` runs your app with `spin up` and opens the dashboard at [localhost:3001](http://127.0.0.1:3001).
 
-Pass dashboard flags before `--` and `spin up` flags after it.
+From another directory, use `-f` or `--from` with a local app directory or manifest. Pass `spin up` options directly or after `--`.
 
 ```sh
-spin dashboard --port 4001 -- --listen 127.0.0.1:4000
+spin dashboard -f ./my-app --build --listen 127.0.0.1:4000
+spin dashboard --port 4001 -- --from ./my-app/dev.toml --runtime-config-file ./runtime.toml
 ```
+
+Component paths and the default `.spin` directory follow the manifest. Relative CLI paths such as `--state-dir` resolve from your working directory.
 
 For the canary build, install from the release manifest.
 
@@ -71,6 +74,7 @@ Install [Hurl](https://hurl.dev/) to run HTTP tests and [wasm-tools](https://git
 
 | Flag | Default | Effect |
 | --- | --- | --- |
+| `-f`, `--from` | Nearest `spin.toml` | Local app directory or manifest file |
 | `--port` | `3001` | Dashboard HTTP port |
 | `--no-open` | Off | Skip opening the browser |
 | `--allow-edits` | Off | Allow edits to `spin.toml` and Hurl files |
@@ -88,7 +92,7 @@ Use Go 1.25.3+, Node.js 22 and npm. The compiled KV explorer is included.
 make ui build
 ```
 
-Run the resulting `dashboard` binary from your app directory. Set `SPIN_BIN_PATH` to override the `spin` executable on your `PATH`.
+Run `./dashboard -f <app-directory>`. Set `SPIN_BIN_PATH` to override the `spin` executable on your `PATH`.
 
 With Rust installed, run `make test vet` for the Go, UI and Rust checks. To install this checkout locally, add the Spin `pluginify` plugin and run the following from the repository root.
 
@@ -97,6 +101,6 @@ rustup target add wasm32-wasip2
 make install
 ```
 
-Run `python3 examples/preview.py` to build and test the [example apps](examples/).
+Run `python3 examples/preview.py` to build and test the [HTTP examples](examples/). For the [HTTP and Redis example](examples/multi-trigger/), run `python3 examples/preview.py --multi-trigger --check`.
 
 [Apache License 2.0](LICENSE) · Experimental plugin developed with AI assistance.

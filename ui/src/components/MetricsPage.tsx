@@ -69,7 +69,7 @@ export default function MetricsPage() {
     if (component) names.add(component)
     return [...names].sort()
   }, [app, series, component])
-  const traces = useMemo(() => groupTraces(spans, buildRouteMap(app)).filter(t => !isExplorerTrace(t)), [app, spans])
+  const traces = useMemo(() => groupTraces(spans, buildRouteMap(app), app).filter(t => !isExplorerTrace(t)), [app, spans])
   const retained = useMemo(() => traces.flatMap(t => t.spans), [traces])
   const data = useMemo(() => traceTiming(traces, component, app), [traces, component, app])
   const groups = useMemo(() => app && data && operationSamples(retained, app, component, data.requests),

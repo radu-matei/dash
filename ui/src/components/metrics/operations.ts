@@ -1,8 +1,9 @@
 import type { AppInfo, Span } from '../../api/client'
+import { sourceName } from '../overview/activity'
 import { componentSpans } from '../overview/componentSpans'
 import { invocations } from '../overview/model'
 import { serviceOperations, spanKey, type ServiceKind } from '../overview/trafficServices'
-import { fmtDuration, isGuestSpan, spanComponent, spanFailed, startDeltaMs } from '../traces/traceUtils'
+import { fmtDuration, isGuestSpan, messageTarget, spanComponent, spanFailed, startDeltaMs } from '../traces/traceUtils'
 import type { HttpRequest } from './requests'
 import { percentile } from './timing'
 
@@ -107,9 +108,9 @@ export function operationSamples(spans: Span[], app: AppInfo, component: string,
   const include = (id: string) => id !== 'dash-kv-explorer' && (!component || component === id)
 
   for (const call of invocations(spans, app)) {
-    if (!include(call.component)) continue
-    const label = call.parentKey ? 'From ' + spanComponent(index.get(call.parentKey)!)
-      : call.chained ? 'Internal call' : call.source === 'trigger:http' ? 'HTTP trigger' : 'Unknown caller'
+    if (!include(call.component) || index.get(call.key)?.kind === 'consumer') continue
+    const label = call.parentKey ? 'From ' + sourceName(call.source)
+      : call.chained ? 'Internal call' : call.source ? sourceName(call.source) + ' trigger' : 'Unknown caller'
     groups.handlers.push({ label, component: call.component, span: index.get(call.key)!, failed: call.failed })
   }
   for (const op of serviceOperations(spans, app)) {
@@ -131,7 +132,7 @@ export function operationSamples(spans: Span[], app: AppInfo, component: string,
   }
   for (const span of spans) {
     if (isGuestSpan(span) || span.kind !== 'consumer') continue
-    const id = spanComponent(span)
+    const id = messageTarget(span, app)?.component ?? spanComponent(span)
     if (!include(id)) continue
     const owner = ids.has(id) ? id : ''
     const system = span.attrs?.['messaging.system'] ?? ''
